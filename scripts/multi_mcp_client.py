@@ -36,6 +36,8 @@ SERVER_REGISTRY: Dict[str, str] = {
     "channel": "factory-channel-mcp-server",
     "factory": "factory-insight-mcp-server",
     "recruitment": "recruitment-mcp-server",
+    "bidding": "bidding-mcp-server",
+    "qualification": "qualification-mcp-server",
 }
 
 # Per-domain remote-URL env var (falls back to the shared HANDAAS_MCP_URL).
@@ -46,6 +48,8 @@ REMOTE_URL_ENV: Dict[str, str] = {
     "channel": "FACTORY_CHANNEL_MCP_URL",
     "factory": "FACTORY_INSIGHT_MCP_URL",
     "recruitment": "RECRUITMENT_MCP_URL",
+    "bidding": "BIDDING_MCP_URL",
+    "qualification": "QUALIFICATION_MCP_URL",
 }
 
 

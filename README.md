@@ -209,6 +209,20 @@ python scripts/compose_fusion_report.py \
 
 HTML 打开时先显示生成期内嵌的静态 SVG 图表，无需 JavaScript；允许 JavaScript 时再以 ECharts 增强 tooltip、图例等交互，交互失败仍保留静态图表。静态优先渲染不保证会剥离 SVG / 图片或只展示 HTML 源码的平台能显示图表。
 
+<!-- DOMAIN_DELIVERABLES_README_DOC -->
+### 领域原生交付物（Multi-Format Deliverables）
+
+除标准 `report.html` / `report.md` / `report.json` 外，默认还在同一输出目录自动生成贴合本领域工作流的高价值交付件：
+
+| 文件 | 说明 |
+| --- | --- |
+| `供应商准入透明加权打分卡_<主体>.xlsx` | 5-Sheet 准入打分卡（供应商准入评审总览 / 可编辑透明加权打分卡 / 红线一票否决与合规核查 / 产能产线与渠道供货线索 / 履约压力测试与隐性关联排查），内置 `SUMPRODUCT` 公式与 1–5 分下拉校验 |
+| `供应商准入评审备忘录_<主体>.docx` | 5 章评审备忘录（合规红线核查 / 产线与渠道线索 / 加权评估框架 / 现场审厂验收清单 / 履约压力、资质标讯与采购冲突/同行陪标排查），通过 OOXML Schema 校验 |
+| `供应商准入交互打分看板_<主体>.html` | 纯离线交互打分看板（支持权重即时调优 + L3/L4 履约压力与利益冲突排查面板 + 静态 `<svg>` 保底），零外部 CDN |
+
+- 依赖扩展：`openpyxl`、`python-docx`；支持 `--no-deliverables`、`--buyer-company`、`--peer-suppliers`、`--probe-top 10` / `--no-deep-probe`。
+- **核验与边界**：仅提供客观合规证据与透明权重框架，未填采购委员会人工评分前不自动输出“准入通过/淘汰”结论。
+
 ### 重渲染已有 JSON
 
 ```bash

@@ -28,25 +28,69 @@ from __future__ import annotations
 
 import argparse
 import pathlib
+import re
 import sys
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 from common import json_dumps, print_json
 from semantic_review import prepare_draft
 from render_report import render_html, render_markdown, html_to_pdf
+from supplier_eval_model import build_supplier_scorecard_model
+from deliver_supplier_workbook import build_supplier_workbook
+from deliver_supplier_docx import build_supplier_docx
+from deliver_supplier_board import render_supplier_board_html
 
 SKILLS_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
+def _safe_filename(name: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\s]+', "_", str(name or "").strip()).strip("_")
+    return (cleaned or "目标供应商")[:40]
+
+
+def generate_deliverables(payload: Dict[str, Any], out_dir: pathlib.Path) -> List[Dict[str, str]]:
+    """Produce 4-Sheet Weighted Scorecard Excel, Admission Memo Word (.docx) & Interactive Board HTML."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    subject = payload.get("subject") or {}
+    core = payload.setdefault("core_analysis", {})
+    if "supplier_scorecard" not in core:
+        core["supplier_scorecard"] = build_supplier_scorecard_model(
+            payload, dry_run=bool((payload.get("data_source") or {}).get("dry_run"))
+        )
+    safe_name = _safe_filename(str(subject.get("enterprise") or subject.get("match_raw") or "目标供应商"))
+    xlsx_path = out_dir / f"供应商准入透明加权打分卡_{safe_name}.xlsx"
+    docx_path = out_dir / f"供应商准入评审备忘录_{safe_name}.docx"
+    board_path = out_dir / f"供应商准入交互打分看板_{safe_name}.html"
+    build_supplier_workbook(payload, xlsx_path)
+    build_supplier_docx(payload, docx_path)
+    board_path.write_text(render_supplier_board_html(payload), encoding="utf-8")
+    deliverables = [
+        {"kind": "xlsx", "title": "供应商准入透明加权打分卡（4-Sheet Excel）", "path": str(xlsx_path)},
+        {"kind": "docx", "title": "供应商准入评审备忘录（Word）", "path": str(docx_path)},
+        {"kind": "board_html", "title": "供应商准入交互打分看板（HTML）", "path": str(board_path)},
+    ]
+    payload["deliverables"] = deliverables
+    return deliverables
+
+
 def _emit(payload: Dict[str, Any], args: argparse.Namespace) -> None:
-    """Write JSON + optional HTML + Markdown output."""
+    """Write JSON + optional HTML + Markdown + deliverables output."""
     payload = prepare_draft(payload)
+
+    if not getattr(args, "no_deliverables", False):
+        deliv_dir = None
+        if args.report_output:
+            deliv_dir = pathlib.Path(args.report_output).expanduser().parent
+        elif args.output:
+            deliv_dir = pathlib.Path(args.output).expanduser().parent
+        if deliv_dir is not None:
+            generate_deliverables(payload, deliv_dir)
 
     if args.output:
         out = pathlib.Path(args.output).expanduser()
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json_dumps(payload, pretty=True), encoding="utf-8")
-        print_json({"ok": True, "json": str(out), "dry_run": args.dry_run})
+        print_json({"ok": True, "json": str(out), "dry_run": args.dry_run, "deliverables": payload.get("deliverables", [])})
     else:
         print_json(payload)
     if args.report_output:
@@ -71,6 +115,10 @@ def main() -> None:
     parser.add_argument("--max-pages", type=int, default=None,
                         help="每个分页明细接口最多请求的页数（正整数，默认 1 页）；每页均计费，先规划结论与数据维度再定预算")
     parser.add_argument("--dry-run", action="store_true", help="不调真实 MCP，读缓存报告做交叉分析")
+    parser.add_argument("--buyer-company", default="", help="可选：招标/采购甲方企业全称，用于排查供应商与采购方隐性股权或高管利益冲突")
+    parser.add_argument("--peer-suppliers", default="", help="可选：同标或候选同行供应商名称（逗号分隔），用于交叉股权/同址同电疑似陪标排查")
+    parser.add_argument("--probe-top", type=int, default=10, help="L4跨MCP深挖前N家子公司传导及资质/标讯/冲突核查（默认10）")
+    parser.add_argument("--no-deep-probe", action="store_true", help="禁用L4采购方/同行关联穿透及资质/标讯补充探测（仅做L3履约压力核验）")
     parser.add_argument("--no-direct-mcp", action="store_true", help="禁用多 MCP 直连，改用旧融合引擎聚合原子报告")
     parser.add_argument("--reports-dir", help="[旧模式] 读取已有原子报告 JSON 的目录")
     parser.add_argument("--skills-dir", help="[旧模式] 运行各原子 skill 生成报告")
@@ -78,17 +126,29 @@ def main() -> None:
     parser.add_argument("--output", help="输出 JSON 路径")
     parser.add_argument("--report-output", help="同时输出 HTML + Markdown")
     parser.add_argument("--pdf-output", help="额外输出 PDF 报告（.pdf）；需要 Playwright + Chromium")
+    parser.add_argument("--no-deliverables", action="store_true", help="跳过生成供应商打分卡 Excel、准入备忘录 Word 与交互看板 HTML")
     args = parser.parse_args()
 
     if args.max_pages is not None and (args.max_pages < 1):
         parser.error("--max-pages 必须为正整数（默认 1）")
 
+    peers = [x.strip() for x in str(args.peer_suppliers or "").split(",") if x.strip()]
     # Default: direct multi-MCP mode (unless legacy flags explicitly request old engine)
     use_direct = not (args.no_direct_mcp or args.reports_dir or args.skills_dir)
     if use_direct:
         print(f"模式: 直连多 MCP 交叉分析（{'dry-run 缓存' if args.dry_run else '真实查询'}）", file=sys.stderr)
         from compose_direct import build_direct_payload
-        payload = build_direct_payload(args.enterprise, args.keyword_type, dry_run=args.dry_run, skills_root=str(SKILLS_ROOT), max_pages=args.max_pages)
+        payload = build_direct_payload(
+            args.enterprise,
+            args.keyword_type,
+            dry_run=args.dry_run,
+            skills_root=str(SKILLS_ROOT),
+            max_pages=args.max_pages,
+            deep_probe=not args.no_deep_probe,
+            probe_top=max(0, args.probe_top),
+            buyer_company=str(args.buyer_company or "").strip(),
+            peer_suppliers=peers,
+        )
         _emit(payload, args)
         return
 

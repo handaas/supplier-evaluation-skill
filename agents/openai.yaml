@@ -1,4 +1,4 @@
 interface:
-  display_name: "供应商评估报告"
-  short_description: "聚合多维度数据，供应商评估（工商+风险+供应链+经营，风险+供应链权重最高），产出带置信度的场景化评分报告（雷达图+综合评分）。"
-  default_prompt: "使用 $supplier-evaluation-report 生成「企业名称」的供应商评估报告：聚合相关维度数据，产出 HTML + Markdown + JSON 报告。"
+  display_name: "供应商准入加权评估与评审工作台"
+  short_description: "直连 6 个 MCP 梳理供应链合规红线与产能线索，产出可编辑透明加权打分卡（.xlsx）、准入评审备忘录（.docx）、交互打分看板（.html）及基线报告。"
+  default_prompt: "使用 $supplier-evaluation-report 对「企业名称」做供应商准入评估，输出可编辑透明加权打分卡 Excel、评审备忘录 Word、交互评估看板 HTML 及基线报告。"

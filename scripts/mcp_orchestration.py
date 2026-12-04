@@ -468,6 +468,42 @@ async def _collect_live(
                     f"{label}工具参数不含分页（仅 keyword），上游 total={total}、"
                     f"实际取得 {len(rows)} 条，其余 {total - len(rows)} 条无法遍历，采集不完整。"
                 )
+
+        # Runtime-discovered extended risk probes (serious violations, IP pledge, tax arrears, bankruptcy)
+        list_tools_fn = getattr(client, "list_tools", None)
+        avail_risk: set[str] = set()
+        if callable(list_tools_fn):
+            try:
+                listed = await list_tools_fn("risk")
+                t_items = listed.get("tools", []) if isinstance(listed, dict) else (listed if isinstance(listed, list) else [])
+                for item in t_items:
+                    if isinstance(item, dict) and item.get("name"):
+                        avail_risk.add(str(item["name"]))
+            except Exception:
+                avail_risk = set()
+        ext_mk = {"matchKeyword": canon, "keywordType": keyword_type}
+        if "risk_insight_serious_violations" in avail_risk:
+            raw["ext_risk_serious"] = await _call_once("risk", "risk_insight_serious_violations", ext_mk)
+        if "risk_insight_intellectual_property_pledge" in avail_risk:
+            raw["ext_risk_ip_pledge"] = await _call_once("risk", "risk_insight_intellectual_property_pledge", ext_mk)
+        if "risk_insight_bankruptcy" in avail_risk:
+            raw["ext_risk_bankruptcy"] = await _call_once("risk", "risk_insight_bankruptcy", ext_mk)
+        if "risk_insight_tax_arrears" in avail_risk:
+            def _sync_tax_call(_tool: str, _arguments: Dict[str, Any]) -> Any:
+                future = asyncio.run_coroutine_threadsafe(_call_once("risk", _tool, _arguments), loop)
+                return future.result()
+            tax_collected = await asyncio.to_thread(
+                collect_detail_pages,
+                _sync_tax_call,
+                "risk_insight_tax_arrears",
+                {**ext_mk, "pageSize": 50},
+                get_rows=_first_list,
+                get_total=_safe_total,
+                is_error=_is_api_error,
+                max_pages=budget,
+            )
+            raw["ext_risk_tax_arrears"] = tax_collected
+            pagination_payloads["欠税公告明细"] = tax_collected
     raw["_resolved"] = resolved
     if pagination_payloads:
         raw["_pagination_payloads"] = pagination_payloads
@@ -635,6 +671,21 @@ def normalize_mcp(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "被执行人记录数": restrictions_total,
         "失信被执行人数": 0,
     }
+    def _clean_list(node: Any) -> tuple[List[Any], int]:
+        if isinstance(node, dict) and node.get("text") == "查询数据为空":
+            return [], 0
+        rows = [
+            r for r in _first_list(node)
+            if isinstance(r, dict) and r.get("text") != "查询数据为空"
+        ]
+        tot = _safe_total(node)
+        return rows, tot if tot is not None else len(rows)
+
+    serious_list, serious_total = _clean_list(raw.get("ext_risk_serious"))
+    ip_pledge_list, ip_pledge_total = _clean_list(raw.get("ext_risk_ip_pledge"))
+    tax_list, tax_total = _clean_list(raw.get("ext_risk_tax_arrears"))
+    bankruptcy_list, bankruptcy_total = _clean_list(raw.get("ext_risk_bankruptcy"))
+
     risk = {
         "_evidence_known": any(
             (
@@ -686,6 +737,14 @@ def normalize_mcp(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "restrictions_total": restrictions_total,
         "mortgages": mortgages_list,
         "mortgages_total": mortgages_total,
+        "serious_violations": serious_list,
+        "serious_violations_total": serious_total,
+        "ip_pledge": ip_pledge_list,
+        "ip_pledge_total": ip_pledge_total,
+        "tax_arrears": tax_list,
+        "tax_arrears_total": tax_total,
+        "bankruptcy": bankruptcy_list,
+        "bankruptcy_total": bankruptcy_total,
         "investments_total": investments_total,
     }
 

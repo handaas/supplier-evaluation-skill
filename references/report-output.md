@@ -77,3 +77,16 @@ python scripts/review_report.py --input output/draft.json --review output/ai-rev
 正常生成 `compose_direct.build_direct_payload`（`compose_fusion_report.py` 默认直连模式）在返回前调用同一函数，JSON/HTML/Markdown 使用同一整理结果；重复调用保持幂等。整理只重算章节填充数并保留构建时声明的章节总数，缺失维度不会被折叠成 100% 覆盖；`data["calls"]` / `_meta["calls"]` 存在时作为既有调用证据传入，不触发二次查询。
 
 审校复核：完整保留有来源的摘要句子及采集层“数据缺口／主体解析受阻”提示；重审不得引用 `/core_analysis/ai_normalization` 等既有 AI 视图作为原始证据。HTML 与 Markdown 应使用一致的样本数量、趋势顺序及数据列，单元格中的竖线和换行不得破坏表格结构。
+
+<!-- DOMAIN_DELIVERABLES_REFOUT_DOC -->
+## 领域原生交付物契约
+
+除统一骨架报告外，`compose_*.py` 在 `prepare_draft()` 后与 `review_report.py` 在 `apply_review()` 后均会在同目录触发领域交付物渲染，并将元数据写入顶层 `deliverables` 列表（每项含 `kind` / `path` / `title`）：
+
+- **`供应商准入透明加权打分卡_<主体>.xlsx`**（`deliverables[].kind = "`xlsx`"`）：5-Sheet 准入打分卡（供应商准入评审总览 / 可编辑透明加权打分卡 / 红线一票否决与合规核查 / 产能产线与渠道供货线索 / 履约压力测试与隐性关联排查），内置 `SUMPRODUCT` 公式与 1–5 分下拉校验。
+- **`供应商准入评审备忘录_<主体>.docx`**（`deliverables[].kind = "`docx`"`）：5 章评审备忘录（合规红线核查 / 产线与渠道线索 / 加权评估框架 / 现场审厂验收清单 / 履约压力、资质标讯与采购冲突及同行陪标排查），通过 OOXML Schema 校验。
+- **`供应商准入交互打分看板_<主体>.html`**（`deliverables[].kind = "`board_html`"`）：纯离线交互打分看板（支持权重即时调优、红线门禁与 L3/L4 履约承压及利益冲突排查 + 静态 `<svg>` 保底），零外部 CDN。
+
+- **开关与依赖**：需安装 `openpyxl`、`python-docx`（及本机 Node.js 用于静态 SVG 预渲染）；支持 `--no-deliverables`、`--buyer-company`、`--peer-suppliers`、`--probe-top 10` / `--no-deep-probe`。
+- **离线与空值保底**：所有 Office 产物需通过 OOXML Schema 校验；所有 HTML 交付物零外部 CDN，稀疏/空数据回退渲染真实证据覆盖率仪表盘 `<svg>`，不编造业务数值。
+- **领域防幻觉底线**：仅提供客观合规证据与透明权重框架，未填采购委员会人工评分前不自动输出“准入通过/淘汰”结论。

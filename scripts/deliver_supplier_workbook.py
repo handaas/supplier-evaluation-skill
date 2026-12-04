@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""Generate 4-Sheet Transparent Weighted Supplier Scorecard Excel (.xlsx) for supplier-evaluation-skill."""
+from __future__ import annotations
+
+import math
+import pathlib
+import unicodedata
+from typing import Any, Mapping, Sequence
+
+import openpyxl
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.datavalidation import DataValidation
+
+from supplier_eval_model import build_supplier_scorecard_model
+from supplier_forensics import build_supplier_forensics
+
+
+def _safe_excel(val: Any) -> Any:
+    if isinstance(val, str) and len(val) > 1 and val[0] in ("=", "+", "-", "@"):
+        return "'" + val
+    return val
+
+
+_NAVY_FILL = PatternFill("solid", fgColor="FF0B3768")
+_WHITE_FILL = PatternFill("solid", fgColor="FFFFFFFF")
+_ZEBRA_FILL = PatternFill("solid", fgColor="FFF8FBFF")
+_RED_FILL = PatternFill("solid", fgColor="FFFEE2E2")
+_AMBER_FILL = PatternFill("solid", fgColor="FFFEF3C7")
+_GOOD_FILL = PatternFill("solid", fgColor="FFDCFCE7")
+_INPUT_FILL = PatternFill("solid", fgColor="FFFFFBEB")
+
+_HEADER_FONT = Font(name="PingFang SC", size=10, bold=True, color="FFFFFFFF")
+_TITLE_FONT = Font(name="PingFang SC", size=13, bold=True, color="FF0B3768")
+_SEC_FONT = Font(name="PingFang SC", size=11, bold=True, color="FF0B3768")
+_BODY_FONT = Font(name="PingFang SC", size=10, color="FF1E293B")
+_BOLD_FONT = Font(name="PingFang SC", size=10, bold=True, color="FF0F172A")
+_MUTED_FONT = Font(name="PingFang SC", size=9, color="FF64748B")
+
+_THIN = Side(style="thin", color="FFCBD5E1")
+_BORDER = Border(left=_THIN, right=_THIN, top=_THIN, bottom=_THIN)
+
+
+def _vw(text: str) -> float:
+    return sum(2.05 if unicodedata.east_asian_width(ch) in ("W", "F") else 1.0 for ch in text)
+
+
+def _lines(text: str, width: float) -> int:
+    if not text:
+        return 1
+    usable = max(8.0, width - 2.5)
+    return max(1, sum(max(1, math.ceil((_vw(ln) * 1.08) / usable)) for ln in str(text).split("\n")))
+
+
+def _banner(ws, max_col: int, title: str, subtitle: str) -> int:
+    ws.views.sheetView[0].showGridLines = True
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=max_col)
+    ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=max_col)
+    c1 = ws.cell(1, 1, title)
+    c1.font = _TITLE_FONT
+    c1.alignment = Alignment(vertical="center")
+    c2 = ws.cell(2, 1, subtitle)
+    c2.font = _MUTED_FONT
+    c2.alignment = Alignment(vertical="center", wrap_text=True)
+    ws.row_dimensions[1].height = 28
+    ws.row_dimensions[2].height = 24
+    return 4
+
+
+def _write_table(
+    ws,
+    start_row: int,
+    headers: Sequence[str],
+    rows: Sequence[Sequence[Any]],
+    widths: Sequence[float],
+    *,
+    wrap_cols: set[int] | None = None,
+    center_cols: set[int] | None = None,
+    status_col: int | None = None,
+) -> int:
+    wrap_cols = wrap_cols or set()
+    center_cols = center_cols or set()
+    ws.row_dimensions[start_row].height = 26
+    for idx, (h, w) in enumerate(zip(headers, widths), start=1):
+        ws.column_dimensions[get_column_letter(idx)].width = w
+        c = ws.cell(start_row, idx, h)
+        c.fill = _NAVY_FILL
+        c.font = _HEADER_FONT
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = _BORDER
+    if not rows:
+        ws.merge_cells(start_row=start_row + 1, start_column=1, end_row=start_row + 1, end_column=len(headers))
+        c = ws.cell(start_row + 1, 1, "当前维度暂无明细记录（需现场/人工补充核验）。")
+        c.fill = _ZEBRA_FILL
+        c.font = _MUTED_FONT
+        for idx in range(1, len(headers) + 1):
+            ws.cell(start_row + 1, idx).border = _BORDER
+        ws.row_dimensions[start_row + 1].height = 24
+        return start_row + 3
+
+    cur = start_row + 1
+    for r_i, row in enumerate(rows):
+        zebra = r_i % 2 == 1
+        max_ln = 1
+        for c_i, val in enumerate(row, start=1):
+            if isinstance(val, Mapping):
+                if "value" in val and any(k in val for k in ("coinType", "unit")):
+                    raw_v = val.get("value")
+                    unit = str(val.get("unit") or "").strip()
+                    coin = str(val.get("coinType") or "").strip()
+                    try:
+                        num = float(raw_v)
+                        num_txt = f"{int(num):,}" if num.is_integer() else f"{num:,.2f}".rstrip("0").rstrip(".")
+                    except (TypeError, ValueError):
+                        num_txt = str(raw_v).strip()
+                    cell_val: Any = f"{num_txt}{' ' + unit if unit else ''}{f'（{coin}）' if coin else ''}".strip() or "-"
+                else:
+                    cell_val = "；".join(f"{k}: {v}" for k, v in val.items() if v not in (None, "", [], {})) or "-"
+            elif isinstance(val, (list, tuple)):
+                cell_val = "、".join(str(x) for x in val if x not in (None, "", [], {})) or "-"
+            else:
+                cell_val = val if val is not None else ""
+            cell = ws.cell(cur, c_i, cell_val)
+            txt = str(cell.value)
+            if status_col == c_i:
+                if "红线" in txt or "异常" in txt or "预警" in txt or "未确认" in txt:
+                    cell.fill = _RED_FILL
+                    cell.font = _BOLD_FONT
+                elif "核验" in txt or "待" in txt:
+                    cell.fill = _AMBER_FILL
+                    cell.font = _BOLD_FONT
+                else:
+                    cell.fill = _GOOD_FILL if ("已确认" in txt or "为 0" in txt or "已披露" in txt) else (_ZEBRA_FILL if zebra else _WHITE_FILL)
+                    cell.font = _BODY_FONT
+            else:
+                cell.fill = _ZEBRA_FILL if zebra else _WHITE_FILL
+                cell.font = _BOLD_FONT if c_i == 1 else _BODY_FONT
+            horiz = "center" if c_i in center_cols else ("right" if isinstance(val, (int, float)) else "left")
+            cell.alignment = Alignment(horizontal=horiz, vertical="top" if c_i in wrap_cols else "center", wrap_text=(c_i in wrap_cols))
+            cell.border = _BORDER
+            if c_i in wrap_cols:
+                max_ln = max(max_ln, _lines(txt, widths[c_i - 1]))
+        ws.row_dimensions[cur].height = max(22, min(115, max_ln * 15 + 8))
+        cur += 1
+    return cur + 1
+
+
+def build_supplier_workbook(payload: Mapping[str, Any], output_path: str | pathlib.Path) -> pathlib.Path:
+    """Write 4-Sheet Transparent Weighted Supplier Evaluation Scorecard Excel (.xlsx)."""
+    core = payload.get("core_analysis") or {}
+    model = core.get("supplier_scorecard") or build_supplier_scorecard_model(
+        payload, dry_run=bool((payload.get("data_source") or {}).get("dry_run"))
+    )
+    wb = openpyxl.Workbook()
+
+    criteria = list(model.get("criteria") or [])
+    c_start = 5
+    c_end = max(c_start, c_start + len(criteria) - 1)
+
+    # Sheet 1: 供应商准入评审总览
+    ws1 = wb.active
+    ws1.title = "供应商准入评审总览"
+    r = _banner(ws1, 4, f"{model['subject_name']} · 供应商准入评估总览与红线门禁", model["banner_note"])
+    ws1.cell(r, 1, "一、准入判定口径与动态公式汇总（连接 Sheet2 人工加权评分）").font = _SEC_FONT
+    r += 1
+    redline_triggered = any(bool(v.get("triggered")) for v in (model.get("veto_checks") or []))
+    sum_rows = [
+        ["主体确认状态", model.get("confirm_reason"), "当前核心定性", model.get("verdict_level")],
+        ["建议准入动作", model.get("verdict_recommendation"), "红线门禁状态", "存在一票否决/阻断项" if redline_triggered else "未触发自动红线（仍须审厂）"],
+        ["权重配置校验(应=100%)", f"=SUM('可编辑透明加权打分卡'!D{c_start}:D{c_end})", "已完成人工评分数", f"=COUNT('可编辑透明加权打分卡'!E{c_start}:E{c_end})&\"/\"&COUNTA('可编辑透明加权打分卡'!A{c_start}:A{c_end})"],
+        ["加权得分汇总(仅人工完成后生效)", f"=IF(COUNT('可编辑透明加权打分卡'!E{c_start}:E{c_end})=COUNTA('可编辑透明加权打分卡'!A{c_start}:A{c_end}),SUM('可编辑透明加权打分卡'!F{c_start}:F{c_end}),\"尚有未评分项，请先完成Sheet2 E列人工核验打分\")", "模型原则", model.get("methodology_note")],
+    ]
+    r = _write_table(ws1, r, ["总览指标", "数值 / 动态公式", "总览指标", "数值 / 说明"], sum_rows, [26, 44, 24, 52], wrap_cols={2, 4})
+    ws1.cell(r - 2, 2).number_format = "0.0%"
+    ws1.cell(r, 1, "二、标的工商与平台概况快照").font = _SEC_FONT
+    r += 1
+    prof_rows = [[k, v] for k, v in (model.get("profile") or {}).items()]
+    _write_table(ws1, r, ["档案字段", "内容（平台/工商公开口径）"], prof_rows, [26, 62], wrap_cols={2})
+    ws1.freeze_panes = "A6"
+
+    # Sheet 2: 可编辑透明加权打分卡
+    ws2 = wb.create_sheet("可编辑透明加权打分卡")
+    _banner(
+        ws2,
+        8,
+        f"{model['subject_name']} · 采购委员会可编辑透明加权打分卡",
+        "规则：D列权重可按企业品类自调（总和100%）；E列浅黄底由评委线下审厂后手动选 1-5 分，F列自动折算百分制贡献（未打分绝不赋分）。",
+    )
+    headers2 = ["编号", "评估维度", "考核要点", "权重", "人工审厂打分(1-5)", "加权得分(满分100×权重)", "公开线索与事实", "现场核验指导"]
+    widths2 = [10, 18, 28, 12, 18, 22, 34, 36]
+    ws2.row_dimensions[4].height = 28
+    for idx, (h, w) in enumerate(zip(headers2, widths2), start=1):
+        ws2.column_dimensions[get_column_letter(idx)].width = w
+        c = ws2.cell(4, idx, h)
+        c.fill = _NAVY_FILL
+        c.font = _HEADER_FONT
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = _BORDER
+
+    for idx, crit in enumerate(criteria):
+        rr = c_start + idx
+        zebra = idx % 2 == 1
+        vals = [
+            crit.get("id"),
+            crit.get("dimension"),
+            crit.get("criterion"),
+            crit.get("weight", 0.0),
+            None,  # E列刻意留空，待采购/QA人工核验录入1-5分
+            f'=IF(E{rr}="","待核验",ROUND(D{rr}*E{rr}*20,2))',
+            crit.get("fact"),
+            crit.get("audit_guide"),
+        ]
+        for c_i, val in enumerate(vals, start=1):
+            cell = ws2.cell(rr, c_i, val)
+            cell.fill = _INPUT_FILL if c_i in (4, 5) else (_ZEBRA_FILL if zebra else _WHITE_FILL)
+            cell.font = _BOLD_FONT if c_i in (1, 5, 6) else _BODY_FONT
+            cell.border = _BORDER
+            horiz = "center" if c_i in (1, 4, 5, 6) else "left"
+            cell.alignment = Alignment(horizontal=horiz, vertical="center" if c_i < 7 else "top", wrap_text=(c_i in (3, 7, 8)))
+            if c_i == 4:
+                cell.number_format = "0%"
+        ws2.row_dimensions[rr].height = 36
+
+    tot_r = c_start + len(criteria)
+    ws2.cell(tot_r, 1, "合计").font = _BOLD_FONT
+    ws2.cell(tot_r, 3, "权重校验 & 已完成加权得分").font = _BOLD_FONT
+    w_tot = ws2.cell(tot_r, 4, f"=SUM(D{c_start}:D{c_end})")
+    w_tot.number_format = "0%"
+    w_tot.font = _BOLD_FONT
+    ws2.cell(tot_r, 5, f'=COUNT(E{c_start}:E{c_end})&" 项已评"').font = _BOLD_FONT
+    ws2.cell(tot_r, 6, f'=SUM(F{c_start}:F{c_end})').font = _BOLD_FONT
+    for c_i in range(1, 9):
+        c = ws2.cell(tot_r, c_i)
+        c.fill = _ZEBRA_FILL
+        c.border = _BORDER
+        c.alignment = Alignment(horizontal="center" if c_i in (1, 4, 5, 6) else "left", vertical="center")
+    ws2.row_dimensions[tot_r].height = 26
+
+    if criteria:
+        dv = DataValidation(type="list", formula1='"1,2,3,4,5"', allow_blank=True)
+        ws2.add_data_validation(dv)
+        dv.add(f"E{c_start}:E{c_end}")
+    ws2.freeze_panes = "A5"
+
+    # Sheet 3: 红线一票否决与合规核查
+    ws3 = wb.create_sheet("红线一票否决与合规核查")
+    r = _banner(ws3, 4, f"{model['subject_name']} · 供应商红线门禁与合规核查", "含司法涉诉、限制高消费、严重违法、欠税及破产探测状态。")
+    ws3.cell(r, 1, "一、红线门禁与合规一票否决项").font = _SEC_FONT
+    r += 1
+    v_rows = [[v.get("item"), v.get("status"), v.get("value"), "必须复核原件" if v.get("triggered") else "按常规尽调保留底稿"] for v in (model.get("veto_checks") or [])]
+    r = _write_table(ws3, r, ["核查项", "状态判定", "公开观察值", "复核要求"], v_rows, [24, 22, 34, 34], wrap_cols={3, 4}, center_cols={2}, status_col=2)
+    ws3.cell(r, 1, "二、风险维度分项计次").font = _SEC_FONT
+    r += 1
+    rd_rows = [[x.get("风险维度"), x.get("记录数")] for x in (model.get("risk_rows") or [])]
+    _write_table(ws3, r, ["风险维度", "上游记录数"], rd_rows, [26, 18], center_cols={2})
+    ws3.freeze_panes = "A5"
+
+    # Sheet 4: 产能产线与渠道供货线索
+    ws4 = wb.create_sheet("产能产线与渠道供货线索")
+    r = _banner(ws4, 4, f"{model['subject_name']} · 工厂产线线索、渠道网络与现场审厂清单", "重要提示：平台返回产线、设备与账期字段仅作线索，不能直接背书真实供货能力。")
+    ws4.cell(r, 1, "一、工厂平台能力线索").font = _SEC_FONT
+    r += 1
+    fc_rows = [[k, v] for k, v in (model.get("factory_clues") or {}).items()]
+    r = _write_table(ws4, r, ["工厂平台字段", "返回线索"], fc_rows, [26, 62], wrap_cols={2})
+    ws4.cell(r, 1, "二、渠道生态公开字段").font = _SEC_FONT
+    r += 1
+    ch_rows = [[k, v] for k, v in (model.get("channel_facts") or {}).items()]
+    r = _write_table(ws4, r, ["渠道字段", "返回事实"], ch_rows, [26, 62], wrap_cols={2})
+    ws4.cell(r, 1, "三、驻厂审核必查清单").font = _SEC_FONT
+    r += 1
+    fa_rows = [[x.get("id"), x.get("area"), x.get("check"), x.get("evidence")] for x in (model.get("audit_checklist") or [])]
+    _write_table(ws4, r, ["编号", "审计领域", "现场审核要点", "关联公开线索"], fa_rows, [12, 20, 46, 36], wrap_cols={3, 4}, center_cols={1})
+    ws4.freeze_panes = "A5"
+
+    # Sheet 5: 履约压力测试与隐性关联排查（L4 关闭时彻底隐藏冲突/标讯/子公司传导子表）
+    core = payload.get("core_analysis") or {}
+    forensics = core.get("supplier_forensics") or build_supplier_forensics(
+        model, report=payload, dry_run=bool((payload.get("data_source") or {}).get("dry_run"))
+    )
+    ds_enabled = (payload.get("data_source") or {}).get("enabled_modules") or {}
+    deep_on = bool(
+        forensics.get("deep_probe_enabled")
+        if "deep_probe_enabled" in forensics
+        else ds_enabled.get("deep_probe_enabled", True)
+    )
+    buyer_on = bool(
+        forensics.get("buyer_conflict_enabled")
+        if "buyer_conflict_enabled" in forensics
+        else ds_enabled.get("buyer_conflict_enabled", True)
+    )
+    fkpis = forensics.get("summary_kpis") or {}
+    ws5 = wb.create_sheet("履约压力测试与隐性关联排查" if deep_on else "履约压力测试与资源核验")
+    r = _banner(
+        ws5,
+        5,
+        f"{model['subject_name']} · 供应商履约压力测试" + ("、资质中标履历及关联冲突排查" if deep_on else "（L3）"),
+        str(forensics.get("methodology") or "评审打分权仍由采购委员会保留于 Sheet2 E列。"),
+    )
+
+    ws5.cell(r, 1, "一、履约承压测试与资源匹配排查（L3）").font = _SEC_FONT
+    r += 1
+    s_rows = [
+        [_safe_excel(s.get("dimension")), _safe_excel(s.get("severity")), _safe_excel(s.get("signal_a")), _safe_excel(s.get("signal_b")), _safe_excel(s.get("audit_action"))]
+        for s in (forensics.get("stress_checks") or [])
+    ]
+    r = _write_table(ws5, r, ["承压维度", "关注级", "产能/经营表象", "风险/受限对比", "建议驻厂/核验动作"], s_rows, [24, 14, 28, 30, 42], wrap_cols={3, 4, 5}, center_cols={2}, status_col=2)
+
+    if deep_on:
+        sec2_title = (
+            f"二、采购方利益冲突与同行疑似陪标关联排查（L4 已穿透 {fkpis.get('probed_entities', 0)} 家实体）"
+            if buyer_on
+            else f"二、历史合作甲方与同行疑似关联排查（L4 已穿透 {fkpis.get('probed_entities', 0)} 家实体）"
+        )
+        ws5.cell(r, 1, sec2_title).font = _SEC_FONT
+        r += 1
+        cf_rows = [
+            [_safe_excel(c.get("target_entity")), _safe_excel(c.get("relation_role")), _safe_excel(c.get("conflict_type")), _safe_excel(c.get("severity")), _safe_excel(c.get("evidence_chain"))]
+            for c in (forensics.get("conflict_and_collusion") or [])
+        ]
+        r = _write_table(ws5, r, ["对比主体", "角色定位", "冲突/合规排查类别", "关注级", "股权/实控人/高管/同址同电证据链"], cf_rows, [28, 18, 22, 14, 54], wrap_cols={1, 5}, center_cols={2, 4}, status_col=4)
+
+        ws5.cell(r, 1, "三、资质证书、中标履历及核心子公司风险传导").font = _SEC_FONT
+        r += 1
+        qual = forensics.get("qual_summary") or {}
+        bid = forensics.get("bidding_summary") or {}
+        qb_rows = [
+            ["高新技术企业认定", _safe_excel(f"{qual.get('hitech_count', 0)} 项（最新：{qual.get('hitech_latest', '-')}）"), "公开资质统计总数", _safe_excel(qual.get("cert_total", "-")), _safe_excel(f"渠道披露主要客户：{qual.get('top_customers', '-')}")],
+            ["历史中标/招投标条数", str(bid.get("bid_count", 0)), "频繁合作甲方", _safe_excel(bid.get("top_buyers", "-")), "结合历史标讯交叉核验行业供货匹配度"],
+        ]
+        r = _write_table(ws5, r, ["专项指标", "结果", "关联维", "统计/分布", "核查备注"], qb_rows, [22, 26, 18, 30, 42], wrap_cols={2, 4, 5})
+
+        sub_rows = [
+            [_safe_excel(x.get("name")), _safe_excel(x.get("ratio")), _safe_excel(x.get("status")), _safe_excel(x.get("risk_score")), _safe_excel(x.get("risk_flags"))]
+            for x in (forensics.get("subsidiary_contagion") or [])
+        ]
+        _write_table(ws5, r, ["核心被投子公司", "持股比例", "经营状态", "风险评分", "司法/执行红线暴露"], sub_rows, [32, 16, 16, 14, 52], wrap_cols={1, 5}, center_cols={2, 3, 4}, status_col=3)
+    ws5.freeze_panes = "A5"
+
+    out = pathlib.Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(str(out))
+    return out

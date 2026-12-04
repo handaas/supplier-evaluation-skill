@@ -16,10 +16,13 @@ import ast
 import datetime as dt
 import json
 import sys
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 import mcp_orchestration as orch
 import cross_analysis as xa
+from supplier_eval_model import build_supplier_scorecard_model
+from supplier_forensics import build_supplier_forensics, probe_supplier_deep
+from supplier_conclusions import synthesize_supplier_conclusions
 from cross_analysis import (
     _pick,
     _i,
@@ -517,6 +520,8 @@ def apply_content_review(
 def build_direct_payload(
     enterprise: str, keyword_type: str, *, dry_run: bool, skills_root: str,
     max_pages: Optional[int] = None, calls: Any = None,
+    deep_probe: bool = False, probe_top: int = 10,
+    buyer_company: str = "", peer_suppliers: Sequence[str] = (),
 ) -> Dict[str, Any]:
     # 1. Collect multi-source data (live MCP or cached reports)
     data = orch.collect_direct(
@@ -861,6 +866,17 @@ def build_direct_payload(
         mortgage_rows,
     )
 
+    risk_data = _risk(data)
+    for ext_key, field_key, ext_title, ext_note in (
+        ("se_serious_violations", "serious_violations", "严重违法失信明细", "严重违法失信名录探测记录"),
+        ("se_ip_pledge", "ip_pledge", "知识产权出质明细", "知识产权出质登记记录"),
+        ("se_tax_arrears", "tax_arrears", "欠税公告明细", "税务欠税公告记录（须核验完税证明）"),
+        ("se_bankruptcy", "bankruptcy", "破产重整明细", "破产案件/重整清算公开线索"),
+    ):
+        ext_rows = [dict(item) for item in (risk_data.get(field_key) or []) if isinstance(item, Mapping)]
+        if ext_rows:
+            _add({"key": ext_key, "title": ext_title, "kind": "table", "note": ext_note}, ext_rows)
+
     # operation
     op_kv = _operation_kv(data)
     _add(
@@ -1083,11 +1099,52 @@ def build_direct_payload(
                 "如需更多明细页，请先规划所需结论与数据维度，再用 --max-pages N 明确页数预算；"
                 "若预算不足以支撑关键结论，必须说明证据缺口与预计所需额外页数，不得悄悄降级结论或扩大计费范围。"
             )
-            report["abstract"] += budget_note
-            report["summary"] += budget_note
             report["caliber"]["limit"] += budget_note
         for note in (meta.get("schema_limited") or {}).values():
-            report["abstract"] += note
-            report["summary"] += note
             report["caliber"]["limit"] += note
-    return apply_content_review(report, evidence)
+    reviewed = apply_content_review(report, evidence)
+    dossier = build_supplier_scorecard_model(reviewed, dry_run=dry_run)
+    probe_res: Optional[Dict[str, Any]] = None
+    if (not dry_run) and deep_probe and probe_top > 0 and subject_confirmed:
+        probe_res = probe_supplier_deep(
+            canon,
+            buyer_company=buyer_company,
+            peer_suppliers=peer_suppliers,
+            investments=_investments(data),
+            max_entities=probe_top,
+        )
+    reviewed.setdefault("core_analysis", {})["supplier_scorecard"] = dossier
+    sup_f = build_supplier_forensics(
+        dossier,
+        report=reviewed,
+        probe_result=probe_res,
+        buyer_company=buyer_company,
+        dry_run=dry_run,
+    )
+    sup_f["deep_probe_enabled"] = bool(deep_probe)
+    sup_f["buyer_conflict_enabled"] = bool(buyer_company or dry_run)
+    if not deep_probe:
+        sup_f["conflict_and_collusion"] = []
+        sup_f["subsidiary_contagion"] = []
+        sup_f["qual_summary"] = {}
+        sup_f["bidding_summary"] = {}
+        if isinstance(sup_f.get("summary_kpis"), dict):
+            sup_f["summary_kpis"]["conflict_links"] = 0
+            sup_f["summary_kpis"]["probed_entities"] = 0
+            sup_f["summary_kpis"]["contagion_alerts"] = 0
+            sup_f["summary_kpis"]["bid_records"] = 0
+            sup_f["summary_kpis"]["hitech_certs"] = 0
+    reviewed["core_analysis"]["supplier_forensics"] = sup_f
+    reviewed.setdefault("data_source", {})["enabled_modules"] = {
+        "deep_probe_enabled": bool(deep_probe),
+        "buyer_conflict_enabled": bool(buyer_company or dry_run),
+    }
+    raw_cnt = sum(
+        len(v) for k, v in core.items()
+        if k != "sections" and isinstance(v, list)
+    ) + int((probe_res or {}).get("probed_entities") or 0) + int(((probe_res or {}).get("bidding_summary") or {}).get("bid_count") or 0)
+    reviewed["data_source"]["data_hygiene"] = {
+        "raw_records": raw_cnt,
+        "summary_text": f"供应商多域 MCP 回数已执行主体归一、列表去重及缺失值核查（核查明细记录 {raw_cnt} 条）。",
+    }
+    return synthesize_supplier_conclusions(reviewed)
