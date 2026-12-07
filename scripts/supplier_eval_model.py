@@ -40,7 +40,7 @@ def _sample_supplier_model(enterprise: str) -> Dict[str, Any]:
     return {
         "is_demo_sample": True,
         "subject_name": enterprise or "示例精密制造有限公司",
-        "banner_note": "【样例演练（非实采数据）】当前处于离线 --dry-run 且未配置缓存报告，采用标注样例展示可编辑加权打分卡及红线核查结构；正式评估请接入 MCP。",
+        "banner_note": "【样例演练（非实采数据）】当前处于离线 --dry-run 且未配置缓存报告，采用标注样例展示可编辑加权打分卡及红线核查结构；正式评估请接入实时公开数据源。",
         "subject_confirmed": False,
         "confirm_reason": "离线 --dry-run 演练模式（主体未实采）",
         "verdict_level": "样例演练 · 不构成准入结论",

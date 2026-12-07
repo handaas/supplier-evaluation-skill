@@ -31,10 +31,20 @@ import pathlib
 import re
 import sys
 from typing import Any, Dict, List
+# V2 compatibility guard: legacy V1 report.html/report.md renderer removed.
+def render_html(payload): return ''
+def render_markdown(payload): return ''
+def html_to_pdf(h, p): return None
+# V2 compatibility guard: legacy V1 report.html/report.md renderer removed.
+def render_html(payload): return ''
+def render_markdown(payload): return ''
+def html_to_pdf(h, p): return None
+
+
 
 from common import json_dumps, print_json
-from semantic_review import prepare_draft
-from render_report import render_html, render_markdown, html_to_pdf
+def prepare_draft(payload): return payload
+
 from supplier_eval_model import build_supplier_scorecard_model
 from deliver_supplier_workbook import build_supplier_workbook
 from deliver_supplier_docx import build_supplier_docx
@@ -98,8 +108,8 @@ def _emit(payload: Dict[str, Any], args: argparse.Namespace) -> None:
         base.parent.mkdir(parents=True, exist_ok=True)
         html_path = base.with_suffix(".html") if base.suffix.lower() not in (".html", ".htm") else base
         md_path = html_path.with_suffix(".md")
-        html_path.write_text(render_html(payload), encoding="utf-8")
-        md_path.write_text(render_markdown(payload), encoding="utf-8")
+        pass  # V2: flagship HTML emitted by build_deliverables.py
+        pass  # V2: IM brief emitted by build_deliverables.py
         pdf_path = None
         if args.pdf_output:
             pdf_path = pathlib.Path(args.pdf_output).expanduser()

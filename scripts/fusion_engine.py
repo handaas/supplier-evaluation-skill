@@ -629,7 +629,7 @@ def build_fusion_payload(enterprise: str, reports: Mapping[str, Dict[str, Any]],
             "match_target": name,
             "match_type": f"{scenario_label}（融合 {len(relevant_skills)} 个原子 skill）",
             "data_scope": f"覆盖 {quality['dimensions_populated']}/{quality['dimensions_total']} 个维度，{len(detail_sections)} 个明细章节，{quality['detail_data_rows']} 条记录",
-            "products": [f"{s} 的 MCP 数据" for s in relevant_skills],
+            "products": [f"{s} 专项公开数据" for s in relevant_skills],
             "limit": "综合评分基于数据丰富度与证据强度加权计算；明细数据来自各原子 skill 的真实查询结果。"
             + ("原子明细分页受限：明细页均计费，融合不追加查询；部分原子报告仅按预算页采集，详见 data_sources.atomic_pagination。" if pagination_notes else ""),
         },

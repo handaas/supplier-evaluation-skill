@@ -22,9 +22,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import threading
+import time
 import pathlib
 import sys
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Sequence
 
 # --------------------------------------------------------------------------- #
 # Server registry: scenario domain key -> upstream MCP server directory
@@ -157,6 +159,228 @@ def _sys_exec() -> str:
     return os.environ.get("HANDAAS_MCP_PYTHON") or sys.executable or "python3"
 
 
+TOOL_PRODUCT_IDS: Dict[str, tuple[str, ...]] = {
+    "advanced_filter_get_enterprise_count": ("690342962e32082a0cfd003a",),
+    "advanced_filter_get_enterprise_list": ("690367b52e32082a0cfd00ba",),
+    "bid_bigdata_bid_search": ("66bf124bf134a4c21b4fc34c",),
+    "bid_bigdata_bid_win_stats": ("6707813f7427e966078e391d",),
+    "bid_bigdata_bidding_detail": ("66bf124bf134a4c21b4fc367",),
+    "bid_bigdata_bidding_info": ("66bf124bf134a4c21b4fc2fa",),
+    "bid_bigdata_fuzzy_search": ("675cea1f0e009a9ea37edaa1",),
+    "bid_bigdata_planned_projects": ("66f3d8c064bd2be52d68a134",),
+    "bid_bigdata_potential_opportunities": ("66d5b7e1537c3f61d646c4d8",),
+    "bid_bigdata_procurement_stats": ("6725e5b9ba65854594baebbc",),
+    "bid_bigdata_purchase_detail": ("66d5b7e1537c3f61d646c59a",),
+    "bid_bigdata_purchase_search": ("66d5b7e1537c3f61d646c588",),
+    "bid_bigdata_tender_stats": ("6707813f7427e966078e392f",),
+    "building_bigdata_building_basic_info": ("6786528b1677add9f93435b4",),
+    "building_bigdata_building_electronic_fence": ("6786528b1677add9f93435ea",),
+    "building_bigdata_building_query": ("6786528b1677add9f93435db",),
+    "building_bigdata_building_yearbook": ("6786528b1677add9f93435d2",),
+    "building_bigdata_fuzzy_search": ("675cea1f0e009a9ea37edaa1",),
+    "building_bigdata_office_address_details": ("6786528b1677add9f934358f",),
+    "building_bigdata_office_address_stats": ("6786528b1677add9f934359d",),
+    "building_bigdata_offsite_office": ("6858d2f89ae50a5069dfe24c",),
+    "building_bigdata_potential_relocation": ("6858f58f7f2b43f4f50bc94f",),
+    "building_bigdata_resident_distribution_stats": ("6786528b1677add9f93435a4",),
+    "building_bigdata_resident_enterprise_details": ("6786528b1677add9f9343582",),
+    "building_bigdata_resident_type_stats": ("6786528b1677add9f93435ab",),
+    "channel_insight_business_relation_graph": ("66bf124bf134a4c21b4fc30b",),
+    "channel_insight_channel_analysis": ("66f3d8bf64bd2be52d68a0fe",),
+    "channel_insight_channel_search": ("66b71b498dd25dbfbe8b0acd",),
+    "channel_insight_enterprise_customers": ("66bf124bf134a4c21b4fc2da",),
+    "channel_insight_enterprise_suppliers": ("66bf124bf134a4c21b4fc2b8",),
+    "channel_insight_fuzzy_search": ("675cea1f0e009a9ea37edaa1",),
+    "cloudmigration_cloud_assets": ("6704f43fa9a1ec205f429e05",),
+    "cloudmigration_domain_info": ("66a0f258ce3408eb23b56706",),
+    "cloudmigration_enterprise_app_list": ("66c702b725f04ab44cd24c53",),
+    "cloudmigration_enterprise_ip_list": ("66bf124af134a4c21b4fc2b1",),
+    "cloudmigration_fuzzy_search": ("675cea1f0e009a9ea37edaa1",),
+    "cloudmigration_ssl_cert_chain": ("6a3e3a83a0fe581b9d344cfb",),
+    "cloudmigration_website_tech_metrics": ("66c33eff3c0917a9a02febd4",),
+    "customs_bigdata_export_order_regions": ("66aa4eac4bb1f40b86c46ea0",),
+    "customs_bigdata_export_product_trends": ("66c9a953268e9d7292c1a919",),
+    "customs_bigdata_export_recruitment_profile": ("66d5b7e0537c3f61d646c346",),
+    "customs_bigdata_export_trends": ("66aa4eac4bb1f40b86c46eab",),
+    "customs_bigdata_fuzzy_search": ("675cea1f0e009a9ea37edaa1",),
+    "customs_bigdata_import_trends": ("6ad04825d15738f4b10f929f",),
+    "customs_bigdata_overseas_buyer_search": ("66d5b7e0537c3f61d646c4be",),
+    "customs_bigdata_overseas_certifications": ("66c9a953268e9d7292c1a96e",),
+    "enterprise_get_actual_controller": ("669fa54f750987876317b308",),
+    "enterprise_get_enterprise_base_info": ("66dbccbec7a7e3460f5e613f", "6682b0b370f56cb7d77701e0", "669e531ce1fd7bff82321d8d",),
+    "enterprise_get_enterprise_branch_info": ("669fa757c629692bdb8d80b7",),
+    "enterprise_get_enterprise_holder_info": ("66b485eadaf8c77fb249a441",),
+    "enterprise_get_enterprise_invest_info": ("669e5ee54efb02e6f96c7c9c",),
+    "enterprise_get_enterprise_main_person_info": ("669fa60021b2cee211ad3ef2",),
+    "enterprise_get_four_level_graph": ("66b0a51fce5e524754b85009",),
+    "enterprise_get_keyword_search": ("675cea1f0e009a9ea37edaa1",),
+    "enterprise_risk_insight_score": ("68fb5d6c5e8fca298e2b1c7f",),
+    "estore_bigdata_cumulative_sales": ("684ad781d4819127431fa016",),
+    "estore_bigdata_ecommerce_product_profile": ("66c33eff3c0917a9a02feba8",),
+    "estore_bigdata_ecommerce_store_info": ("66a34ccedbee527b7a831c98",),
+    "estore_bigdata_fuzzy_search": ("675cea1f0e009a9ea37edaa1",),
+    "estore_bigdata_global_online_store_profile": ("66d5b7df537c3f61d646c327",),
+    "estore_bigdata_independent_site_detail": ("670781407427e966078e3b28",),
+    "exhibition_bigdata_exhibition_exhibitors": ("66a2684651cde0f1e3aeff5a",),
+    "exhibition_bigdata_exhibition_participation": ("66a26918ff3066996ecc6471",),
+    "exhibition_bigdata_exhibition_search": ("66a0f6ca477cbe5f7605973f",),
+    "exhibition_bigdata_exhibition_venue_search": ("66e2d2ca428a1f4cd69c1083",),
+    "exhibition_bigdata_exhibitor_search": ("66d5b7e0537c3f61d646c473",),
+    "exhibition_bigdata_fuzzy_search": ("675cea1f0e009a9ea37edaa1",),
+    "exhibition_bigdata_similar_exhibitions": ("66d5b7e1537c3f61d646c510",),
+    "factory_insight_factory_capabilities": ("66aa4eac4bb1f40b86c46ee6",),
+    "factory_insight_factory_info": ("66aa4eac4bb1f40b86c46ebd",),
+    "factory_insight_factory_product_stats": ("6725e5b9ba65854594baebd2",),
+    "factory_insight_factory_profile": ("66aa4eac4bb1f40b86c46f0b",),
+    "factory_insight_factory_search": ("66aa4eac4bb1f40b86c46efe",),
+    "factory_insight_fuzzy_search": ("675cea1f0e009a9ea37edaa1",),
+    "goods_brand": ("66c702b725f04ab44cd24d5e", "66d5b7e1537c3f61d646c573",),
+    "goods_channel": ("66c702b725f04ab44cd24c83", "672b3125338beb3ec2f5dc43",),
+    "goods_enterprise_products": ("6a62157cb050fd2d69e9f7ff", "66c33eff3c0917a9a02feb9d",),
+    "goods_enterprise_search": ("675cea1f0e009a9ea37edaa1",),
+    "goods_overseas_store_products": ("66d5b7e0537c3f61d646c496",),
+    "goods_search": ("66c9a954268e9d7292c1a9ab", "6a609f509d30d4fcc00ccff5",),
+    "information_company_news": ("66b485eadaf8c77fb249a455",),
+    "information_enterprise_search": ("675cea1f0e009a9ea37edaa1",),
+    "information_industry_news": ("6a60928a935bb6a5c6bbd68f",),
+    "information_monitor": ("66b338e274bf098447db7efd", "66b485eadaf8c77fb249a455",),
+    "information_search": ("6a60928a935bb6a5c6bbd68f",),
+    "information_topic": ("6a60928a935bb6a5c6bbd68f",),
+    "news_bigdata_fuzzy_search": ("675cea1f0e009a9ea37edaa1",),
+    "news_bigdata_news_list": ("66b485eadaf8c77fb249a455",),
+    "news_bigdata_news_stats": ("66b338e274bf098447db7efd",),
+    "operation_insight_brand_profile": ("66c33eff3c0917a9a02feb80",),
+    "operation_insight_business_scale": ("67189489ae286373219cdd32",),
+    "operation_insight_company_trends": ("67f3af2fac893a1d33dadebe",),
+    "operation_insight_enterprise_rankings": ("67f3be85ac893a1d33dadfbf",),
+    "operation_insight_financing_info": ("66a0f56efc5601eba12cc2e3",),
+    "operation_insight_fuzzy_search": ("675cea1f0e009a9ea37edaa1",),
+    "operation_insight_news_sentiment_stats": ("66b338e274bf098447db7efd",),
+    "operation_insight_product_tags": ("66c33eff3c0917a9a02feb6f",),
+    "operation_insight_similar_projects": ("66b0a51fce5e524754b8502d",),
+    "operation_insight_tax_qualifications": ("66a0f66a5646e2b0fc8ae758",),
+    "patent_bigdata_fee_info": ("66d5b7df537c3f61d646c21c",),
+    "patent_bigdata_fuzzy_search": ("675cea1f0e009a9ea37edaa1",),
+    "patent_bigdata_patent_search": ("66b338e274bf098447db7f37",),
+    "patent_bigdata_patent_stats": ("66d5b7df537c3f61d646c230",),
+    "patent_bigdata_pledge_info": ("66d5b7e0537c3f61d646c37d",),
+    "patent_bigdata_rejection_info": ("66d5b7df537c3f61d646c26f",),
+    "patent_bigdata_transfer_info": ("66d5b7df537c3f61d646c25b",),
+    "policy_bigdata_approved_project_list": ("66c702b725f04ab44cd24c8f",),
+    "policy_bigdata_approved_project_stats": ("66c702b725f04ab44cd24c9c",),
+    "policy_bigdata_fuzzy_search": ("675cea1f0e009a9ea37edaa1",),
+    "policy_bigdata_policy_info": ("66c702b725f04ab44cd24cd6",),
+    "policy_bigdata_policy_search": ("66c702b725f04ab44cd24ceb",),
+    "policy_bigdata_tech_project_search": ("66e2d2ca428a1f4cd69c10db",),
+    "qualification_bigdata_administrative_licenses": ("669fb610a32fff27615b0c03",),
+    "qualification_bigdata_enterprise_qualifications": ("67f3b410ac893a1d33dadef5",),
+    "qualification_bigdata_fuzzy_search": ("675cea1f0e009a9ea37edaa1",),
+    "qualification_bigdata_hitech_enterprise_cert": ("669f8ec259dda752d9799950",),
+    "qualification_bigdata_honor_qualifications": ("66b71b498dd25dbfbe8b0a9f",),
+    "qualification_bigdata_pollution_permit": ("669fb43c20af1f9f069fd234",),
+    "qualification_bigdata_qualification_certificate_profile": ("66a24df68912d491d34ab0a1",),
+    "recruitment_business_scale": ("67189489ae286373219cdd32",),
+    "recruitment_demand_analysis": ("66b338e274bf098447db7f09", "66b338e274bf098447db7f1b",),
+    "recruitment_employer_profile": ("66b338e274bf098447db7f1b",),
+    "recruitment_enterprise_search": ("675cea1f0e009a9ea37edaa1",),
+    "recruitment_job_search": ("66b338e274bf098447db7f09",),
+    "recruitment_salary": ("66b338e274bf098447db7f09",),
+    "recruitment_social_security_info": ("66a25a5fc9953b6f556f310c",),
+    "recruitment_trend": ("66b338e274bf098447db7f1b",),
+    "risk_insight_bankruptcy": ("66a0e1672a48e767de32be6a",),
+    "risk_insight_business_anomalies": ("66a248f381d41651f2689d95",),
+    "risk_insight_chattel_mortgage": ("66a0e19aa84e3d948a9fc373",),
+    "risk_insight_consumption_restrictions": ("669e3087d6e30dd7e6d03e55",),
+    "risk_insight_court_announcements": ("669f997d0839b73a327efb4f",),
+    "risk_insight_court_hearings": ("66a0e123bc2d198e864482c4",),
+    "risk_insight_fuzzy_search": ("675cea1f0e009a9ea37edaa1",),
+    "risk_insight_intellectual_property_pledge": ("66a0e1ca10026dc291e21049",),
+    "risk_insight_litigation_risk_profile": ("66bb1aa834d3cd3e43928163",),
+    "risk_insight_penalties": ("66a24a59515324c521d6610d",),
+    "risk_insight_serious_violations": ("669fb97b76742e172f2a5193",),
+    "risk_insight_tax_arrears": ("66a2480300a6ab89702c993a",),
+    "store_bigdata_catering_suppliers": ("66f3d8bf64bd2be52d68a11a",),
+    "store_bigdata_company_restaurant_branches": ("66f3d8bf64bd2be52d68a0e9",),
+    "store_bigdata_fuzzy_search": ("675cea1f0e009a9ea37edaa1",),
+    "store_bigdata_offline_store_search": ("66ed53be15858a879f40242f",),
+    "store_bigdata_restaurant_branch_stats": ("66f3d8c064bd2be52d68a159",),
+    "supply_get_down_stream_enterprises": ("68c02fb58cc760ff46ee948e",),
+    "supply_get_down_stream_products": ("68c02b268cc760ff46ee93c3",),
+    "trademark_bigdata_detail": ("66ed53be15858a879f40232a",),
+    "trademark_bigdata_fuzzy_search": ("675cea1f0e009a9ea37edaa1",),
+    "trademark_bigdata_register_search": ("66c702b725f04ab44cd24cad",),
+    "trademark_bigdata_trademark_profile": ("671357d127ab3417e1f3f21b",),
+    "trademark_bigdata_trademark_search": ("66b485eadaf8c77fb249a3cc",),
+    "trademark_bigdata_trademark_stats": ("66d5b7df537c3f61d646c2dc",),
+}
+
+DEFAULT_PRODUCT_QPS = 5.0
+
+
+def _resolve_product_qps(default: float = DEFAULT_PRODUCT_QPS) -> float:
+    raw = os.environ.get("HANDAAS_PRODUCT_QPS")
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        val = float(str(raw).strip())
+    except ValueError:
+        return default
+    if val != val or val == float("inf") or val == float("-inf"):
+        return default
+    return val
+
+
+class _AsyncProductRateLimiter:
+    """相同 product_id 的异步频率限制器（默认 5 QPS，不同商品互不阻塞）。"""
+
+    def __init__(self, qps: Optional[float] = None) -> None:
+        self._fixed_qps = qps
+        self._lock = threading.Lock()
+        self._next_allowed: Dict[str, float] = {}
+
+    def _qps(self) -> float:
+        return _resolve_product_qps() if self._fixed_qps is None else self._fixed_qps
+
+    def _reserve_wait(self, product_ids: Sequence[str]) -> float:
+        qps = self._qps()
+        keys = tuple(dict.fromkeys(pid for pid in product_ids if pid))
+        if qps <= 0 or not keys:
+            return 0.0
+        interval = 1.0 / qps
+        with self._lock:
+            now = time.monotonic()
+            if len(self._next_allowed) > 1024:
+                self._next_allowed = {k: v for k, v in self._next_allowed.items() if v > now}
+            scheduled = max([now, *(self._next_allowed.get(k, now) for k in keys)])
+            next_slot = scheduled + interval
+            for k in keys:
+                self._next_allowed[k] = next_slot
+            return max(0.0, scheduled - now)
+
+    async def acquire(self, *product_ids: str) -> float:
+        wait = self._reserve_wait(product_ids)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        return wait
+
+    def reset(self, product_id: Optional[str] = None) -> None:
+        with self._lock:
+            if product_id is None:
+                self._next_allowed.clear()
+            else:
+                self._next_allowed.pop(product_id, None)
+
+
+_PRODUCT_RATE_LIMITER = _AsyncProductRateLimiter()
+
+
+def _product_keys_for_tool(domain: str, tool: str) -> tuple[str, ...]:
+    pids = TOOL_PRODUCT_IDS.get(tool)
+    if pids:
+        return pids
+    return (f"{domain}:{tool}",)
+
+
 class MultiMcpClient:
     """Manages one persistent MCP session per domain, reused across tool calls.
 
@@ -169,6 +393,7 @@ class MultiMcpClient:
     def __init__(self, domains: Optional[list[str]] = None) -> None:
         self._domains = domains or list(SERVER_REGISTRY)
         self._sessions: Dict[str, Any] = {}
+        self._domain_locks: Dict[str, asyncio.Lock] = {}
         self._stack: contextlib.AsyncExitStack = contextlib.AsyncExitStack()
 
     async def __aenter__(self) -> "MultiMcpClient":
@@ -186,6 +411,13 @@ class MultiMcpClient:
 
     async def ensure_session(self, domain: str) -> Any:
         """Open (or reuse) a persistent session for *domain*."""
+        if domain in self._sessions:
+            return self._sessions[domain]
+        lock = self._domain_locks.setdefault(domain, asyncio.Lock())
+        async with lock:
+            return await self._ensure_session_locked(domain)
+
+    async def _ensure_session_locked(self, domain: str) -> Any:
         if domain in self._sessions:
             return self._sessions[domain]
         conn = get_connection(domain)
@@ -243,6 +475,7 @@ class MultiMcpClient:
         """
         try:
             session = await self.ensure_session(domain)
+            await _PRODUCT_RATE_LIMITER.acquire(*_product_keys_for_tool(domain, tool))
             result = await asyncio.wait_for(session.call_tool(tool, arguments), timeout=timeout)
             return _extract_tool_result(result)
         except Exception as exc:
@@ -289,5 +522,4 @@ class MultiMcpClient:
             except Exception as exc:
                 # last-resort isolation: should not reach here because call() swallows errors
                 results[f"_task_error_{len(results)}"] = {"_error": str(exc)}
-        return results
         return results
