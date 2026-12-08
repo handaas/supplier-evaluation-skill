@@ -105,7 +105,7 @@ def _pagination_gate(report: Mapping[str, Any]) -> Dict[str, Any]:
 
 def _detail_conf(sample_n: int, gate: Mapping[str, Any], *, is_stats: bool = False, is_l4: bool = False) -> Tuple[str, float]:
     if is_l4:
-        return "高置信(跨源核验)", 1.0
+        return "高置信(多维交叉核验)", 1.0
     if is_stats:
         return "高置信(全量统计)", 0.95
     trunc = gate.get("truncated") or []
@@ -113,7 +113,7 @@ def _detail_conf(sample_n: int, gate: Mapping[str, Any], *, is_stats: bool = Fal
         return f"中置信(样本{sample_n}条)", 0.85
     if trunc and sample_n > 0:
         lbl, f, t = trunc[0]
-        return f"样本观察({f}/{t}条，建议--max-pages 5)", 0.68
+        return f"样本观察({f}/{t}条，可扩样复核)", 0.68
     if sample_n > 0:
         return f"样本观察(样本{sample_n}条)", 0.72
     return "线索观察(待补采)", 0.60
@@ -216,7 +216,7 @@ def _apply_conclusions(
             extra_bits.append(consolidated_limit_note)
         if gate["small_truncated"]:
             lbl, f, t = gate["truncated"][0]
-            gate_txt = f"采样边界提示：{lbl}当前仅采集 {f}/{t} 条，明细级规律标注为「样本观察」，如需全量统计请使用 --max-pages 5 或更高预算。"
+            gate_txt = f"采样边界提示：{lbl}当前仅采集 {f}/{t} 条，明细级规律标注为「样本观察」，如需全量统计可扩大分页采样范围复核。"
             if "采样边界提示" not in str(caliber.get("limit") or ""):
                 extra_bits.append(gate_txt)
         if extra_bits:
@@ -246,9 +246,9 @@ def _extract_findings(report: Mapping[str, Any]) -> List[Dict[str, Any]]:
     if confs:
         conf, cs = _detail_conf(len(confs), gate, is_l4=True)
         out.append(_mk(
-            "高关注", conf, cs, "L4采购方利益冲突/陪标排查",
-            f"检出 {len(confs)} 项隐性关联/利益冲突线索（首项：{confs[0].get('entity_a')} ↔ {confs[0].get('entity_b')}）",
-            f"证据链：{confs[0].get('evidence') or confs[0].get('chain') or '-'}",
+            "高关注", conf, cs, "采购方利益冲突与陪标排查",
+            f"检出 {len(confs)} 项隐性关联/利益冲突线索（首项：{confs[0].get('target_entity') or confs[0].get('entity_a')}）",
+            f"证据链：{confs[0].get('evidence_chain') or confs[0].get('evidence') or confs[0].get('chain') or '-'}",
             "立即移交内审廉洁合规部门核查采购回避与同行陪标嫌疑",
         ))
 
@@ -256,7 +256,7 @@ def _extract_findings(report: Mapping[str, Any]) -> List[Dict[str, Any]]:
     for st in stress[:2]:
         conf, cs = _detail_conf(0, gate, is_stats=True)
         out.append(_mk(
-            str(st.get("severity") or "中关注"), conf, cs, f"L3{st.get('dimension', '履约压力核验')}",
+            str(st.get("severity") or "中关注"), conf, cs, str(st.get("dimension") or "履约压力核验"),
             f"{st.get('dimension', '履约核验')}：{st.get('signal_b') or st.get('finding') or '-'}",
             f"对照：{st.get('signal_a', '-')}",
             str(st.get("audit_action") or st.get("action") or "在 Excel 透明加权打分卡中补充现场审厂分并核验账期承受能力"),
@@ -266,20 +266,39 @@ def _extract_findings(report: Mapping[str, Any]) -> List[Dict[str, Any]]:
     if subs:
         conf, cs = _detail_conf(len(subs), gate, is_l4=True)
         out.append(_mk(
-            "高关注", conf, cs, "L4供应商关联子公司传导",
+            "高关注", conf, cs, "供应商关联子公司风险传导",
             f"穿透 {len(f.get('subsidiary_contagion') or [])} 家子公司，检出 {len(subs)} 家存在司法风险暴露（首家：{subs[0].get('name')}）",
             f"暴露信号：{subs[0].get('risk_flags', '-')}",
             "确认实际签约及生产交付主体与涉诉子公司法律隔离，并在合同中增设连带违约保护条款",
+        ))
+
+    peers = list(sc.get("peer_comparison") or core.get("peer_comparison") or [])
+    if len(peers) >= 2:
+        conf, cs = _detail_conf(len(peers), gate, is_stats=True)
+        top_p = peers[0]
+        veto_n = sum(1 for p in peers if p.get("veto_triggered"))
+        out.append(_mk(
+            "核心发现", conf, cs, "多候选供应商横向比选结论",
+            f"共完成 {len(peers)} 家候选供应商同口径比选，首推「{top_p.get('name')}」（基准分 {top_p.get('weighted_score')} 分，{top_p.get('veto_status')}），红线触发 {veto_n} 家",
+            "按同一 6 维加权基准规则与一票否决门禁横向对比注册资本、高新/资质数、司法涉诉与工厂渠道信号",
+            "依据多候选供应商横向比选总表优先安排前两名入围驻厂审核，红线触发主体暂缓准入",
         ))
 
     qs = f.get("qual_summary") or {}
     bs = f.get("bidding_summary") or {}
     if qs or bs:
         conf, cs = _detail_conf(0, gate, is_l4=True)
+        raw_custs = [c.strip() for c in str(qs.get("top_customers") or "").split("、") if c.strip() and c.strip() != "-"]
+        if len(raw_custs) > 3:
+            cust_disp = "、".join(raw_custs[:3]) + f" 等 {len(raw_custs)} 家"
+        elif raw_custs:
+            cust_disp = "、".join(raw_custs)
+        else:
+            cust_disp = "-"
         out.append(_mk(
-            "核心发现", conf, cs, "L4资质与历史中标履约背书",
-            f"跨源核验高企认证 {qs.get('hitech_count', 0)} 条，近样本招投标 {bs.get('bid_count', 0)} 条，代表下游客户涵盖：{str(qs.get('top_customers', '-'))[:55]}",
-            f"跨源穿透主体 {int((f.get('summary_kpis') or {}).get('probed_entities') or 0)} 家，利益冲突 {len(confs)} 条",
+            "核心发现", conf, cs, "资质与历史中标履约背书",
+            f"核验高企认证 {qs.get('hitech_count', 0)} 条，近样本招投标 {bs.get('bid_count', 0)} 条，代表下游客户涵盖：{cust_disp}",
+            f"核查关联主体 {int((f.get('summary_kpis') or {}).get('probed_entities') or 0)} 家，利益冲突 {len(confs)} 条",
             "结合 Excel 可编辑透明加权打分卡完成现场审厂、打样验收与账期条款敲定",
         ))
     return out

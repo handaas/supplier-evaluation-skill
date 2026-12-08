@@ -20,8 +20,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 import mcp_orchestration as orch
 import cross_analysis as xa
-from supplier_eval_model import build_supplier_scorecard_model
-from supplier_forensics import build_supplier_forensics, probe_supplier_deep
+from supplier_eval_model import build_peer_comparison_table, build_supplier_scorecard_model
+from supplier_forensics import build_supplier_forensics, probe_peer_benchmarks, probe_supplier_deep
 from supplier_conclusions import synthesize_supplier_conclusions
 from cross_analysis import (
     _pick,
@@ -1103,16 +1103,24 @@ def build_direct_payload(
         for note in (meta.get("schema_limited") or {}).values():
             report["caliber"]["limit"] += note
     reviewed = apply_content_review(report, evidence)
+    clean_peers = [str(p or "").strip() for p in peer_suppliers if str(p or "").strip()]
+    if clean_peers:
+        reviewed.setdefault("subject", {})["peer_suppliers"] = clean_peers
     dossier = build_supplier_scorecard_model(reviewed, dry_run=dry_run)
     probe_res: Optional[Dict[str, Any]] = None
+    peer_benchmarks: List[Dict[str, Any]] = []
     if (not dry_run) and deep_probe and probe_top > 0 and subject_confirmed:
         probe_res = probe_supplier_deep(
             canon,
             buyer_company=buyer_company,
-            peer_suppliers=peer_suppliers,
+            peer_suppliers=clean_peers,
             investments=_investments(data),
             max_entities=probe_top,
         )
+        peer_benchmarks = list((probe_res or {}).get("peer_benchmarks") or [])
+    elif (not dry_run) and clean_peers and subject_confirmed:
+        peer_benchmarks = probe_peer_benchmarks(canon, clean_peers)
+
     reviewed.setdefault("core_analysis", {})["supplier_scorecard"] = dossier
     sup_f = build_supplier_forensics(
         dossier,
@@ -1135,9 +1143,23 @@ def build_direct_payload(
             sup_f["summary_kpis"]["bid_records"] = 0
             sup_f["summary_kpis"]["hitech_certs"] = 0
     reviewed["core_analysis"]["supplier_forensics"] = sup_f
+
+    peer_comparison = build_peer_comparison_table(
+        dossier,
+        sup_f,
+        reviewed,
+        peer_benchmarks=peer_benchmarks,
+        peer_suppliers=clean_peers,
+        dry_run=dry_run,
+    )
+    if peer_comparison:
+        dossier["peer_comparison"] = peer_comparison
+        reviewed["core_analysis"]["peer_comparison"] = peer_comparison
+
     reviewed.setdefault("data_source", {})["enabled_modules"] = {
         "deep_probe_enabled": bool(deep_probe),
         "buyer_conflict_enabled": bool(buyer_company or dry_run),
+        "peer_comparison_enabled": bool(peer_comparison),
     }
     raw_cnt = sum(
         len(v) for k, v in core.items()

@@ -17,7 +17,7 @@ DOMAIN_REF_BASIS = '公开工商存续与资本信息、司法与行政处罚记
 BRIEF_PREFIX = '供应商评估速报'
 LAYOUT_MODE = 'standard'
 
-DOMAIN_GLOSSARY: List[Tuple[str, str]] = [('五维能力评分框架', '围绕主体合规、履约交付、技术资质、经营稳健与风控红线 5 大维度量化打分，输出明确准入建议。'), ('履约压测（Stress Test）', '结合历史单笔中标规模、涉诉执行金额及动产抵押情况，评估供应商承接大额订单的抗风险能力。'), ('利益冲突与陪标核验', '当指定采购方（--buyer-company）或同行候选商（--peer-suppliers）时，自动穿透双方股权与高管交叉线索。'), ('资质效期悬崖', '重点监测核心体系认证、生产许可或工程资质的到期时间，避免合作期内因证照失效导致断供。'), ('一票否决红线', '失信被执行、吊销营业执照、重大环保/安全停产处罚等直接触发审慎/暂缓准入预警。'), ('委员会复核机制', '量化评分用于高效初筛排序，最终准入与分级授信建议结合现场验厂与商务条款评审确认。')]
+DOMAIN_GLOSSARY: List[Tuple[str, str]] = [('多维能力评估框架', '围绕司法信用与合规红线、主体资信、高新与专业资质、产线产能、渠道生态与履约稳健等维度综合评估，输出明确准入建议。'), ('多候选供应商横向比选', '传入多家候选同行供应商时，在同一评分规则与一票否决门禁下横向对比加权基准分、注册资本、高新/资质数、涉诉计数与工厂渠道信号。'), ('履约压测（Stress Test）', '结合历史单笔中标规模、涉诉执行金额及动产抵押情况，评估供应商承接大额订单的抗风险能力。'), ('利益冲突与陪标核验', '当指定采购方或同行候选商时，自动穿透双方股权、实控人、高管与同址同电交叉线索。'), ('资质效期悬崖', '重点监测核心体系认证、生产许可或工程资质的到期时间，避免合作期内因证照失效导致断供。'), ('一票否决红线', '失信被执行、限制高消费、吊销营业执照、破产重整、严重违法失信或欠税公告等直接触发暂缓/否决准入预警。'), ('委员会复核机制', '公开数据基准分用于高效初筛排序，最终准入与分级授信建议结合现场验厂与商务条款评审确认。')]
 
 _LEGACY_COPY_REPLACEMENTS: Tuple[Tuple[str, str], ...] = (
     (
@@ -66,8 +66,33 @@ _MCP_JARGON_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\d+\s*(?:个|域|大直连)\s*MCP", re.I), "多业务域公开数据"),
     (re.compile(r"真实多\s*MCP\s*直连", re.I), "实时多域采集"),
     (re.compile(r"的\s*MCP\s*数据", re.I), "专项公开数据"),
-    (re.compile(r"(?:检查|接入|查询|连接)\s*MCP\s*(?:连接|并|服务)?", re.I), "核查公开数据源"),
-    (re.compile(r"\bMCP\b", re.I), "公开数据源"),
+    (re.compile(r"(?:检查|接入|查询|连接)\s*MCP\s*(?:连接|并|服务)?", re.I), "核查公开商业与政务信息"),
+    (re.compile(r"\bMCP\b", re.I), "公开信息渠道"),
+)
+
+
+_INTERNAL_TERM_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"[（(]\s*L[1-4](?:\s*[+＋/／–-]\s*L[1-4])?\s*[）)]"), ""),
+    (re.compile(r"\[\s*L(\d+)\s*/\s*L(\d+)\s*\]"), r"（第\1/\2层穿透）"),
+    (re.compile(r"(?<![A-Za-z0-9])L[1-4]\s*[+＋/／–-]\s*L[1-4]\s*"), ""),
+    (re.compile(r"(结合|综合|融合|与|及)\s*L[1-4]\s*"), r"\1"),
+    (re.compile(r"(?<![A-Za-z0-9_-])L[1-4]\s*(?=[\u4e00-\u9fa5])"), ""),
+    (re.compile(r"(?<![A-Za-z0-9_-])L[1-4](?![A-Za-z0-9_-])"), ""),
+    (re.compile(r"跨源核验"), "多维交叉核验"),
+    (re.compile(r"跨源穿透"), "多维关联穿透"),
+    (re.compile(r"上游返回\s*"), "公开记录显示 "),
+    (re.compile(r"上游字段名?"), "统计口径标识"),
+    (re.compile(r"公开数据源"), "公开商业与政务信息"),
+    (re.compile(r"V2\s*旗舰出版级打印视图"), "A4 打印排版视图"),
+    (re.compile(r"旗舰出版级"), "专业"),
+    (re.compile(r"出版级\s*"), "正式 "),
+    (re.compile(r"旗舰级\s*"), "专业 "),
+    (re.compile(r"核心抓手"), "核心举措"),
+    (re.compile(r"抓手"), "着力点"),
+    (re.compile(r"作战台账"), "跟进台账"),
+    (re.compile(r"作战"), "专项执行"),
+    (re.compile(r"[（(]--buyer-company[）)]", re.I), ""),
+    (re.compile(r"[（(]--peer-suppliers[）)]", re.I), ""),
 )
 
 
@@ -107,6 +132,9 @@ def sanitize_scope_copy(val: Any) -> str:
             txt = rx.sub(repl, txt)
     for rx, repl in _SKILL_META_PATTERNS:
         txt = rx.sub(repl, txt)
+    for rx, repl in _INTERNAL_TERM_PATTERNS:
+        txt = rx.sub(repl, txt)
+    txt = re.sub(r"[ \t]{2,}", " ", txt)
     return txt
 
 
@@ -132,7 +160,7 @@ _HL_PATTERN = re.compile(
     r"人工核实|原件核验|现场验厂|补充核查|签署CP|提前续证|专利FTO|供应商入库|技术标前置对接|联合体投标|备选二供|降本替代|精准破冰|扩样复核|重点跟进|对标突破"
     r")"
     r"|(?P<num>"
-    r"(?:CR\d|P[012](?:/P[012])?|L[1-4](?:\s*[–-]\s*L?[1-4])?|T[1-4]|Q[1-4]|Top\s*\d+)(?:\s*[≈约]\s*\d+(?:\.\d+)?%?)?"
+    r"(?<![A-Za-z0-9-])(?:CR\d|P[012](?:/P[012])?|L[1-4](?:\s*[–-]\s*L?[1-4])?|T[1-4]|Q[1-4]|Top\s*\d+)(?![A-Za-z0-9:])(?:\s*[≈约]\s*\d+(?:\.\d+)?%?)?"
     r"|\d{4}-\d{2}-\d{2}(?:\s*[至–-]\s*\d{4}-\d{2}-\d{2})?"
     r"|\d{4}\s*[–-]\s*\d{4}"
     r"|\d{4}\s*年"
@@ -585,7 +613,7 @@ def _render_top_v2_blocks(payload: Mapping[str, Any]) -> Tuple[str, str]:
         '</div><span class="v2-badge">阅读说明与术语表</span></div>'
         f'<div class="bv-gloss-grid">{gloss_items}</div>'
         '</section>'
-        f'<footer class="v2-print-footer">{_esc(target)} · {_esc(DOMAIN_NAME)}（V2 旗舰出版级打印视图） · 生成日期 {_esc(gen_at)}</footer>'
+        f'<footer class="v2-print-footer">{_esc(target)} · {_esc(DOMAIN_NAME)}（A4 打印排版视图） · 生成日期 {_esc(gen_at)}</footer>'
     )
     return exec_html + cal_html + issues_html, bottom_html
 
@@ -705,7 +733,7 @@ def render_domain_brief_md(payload: Mapping[str, Any]) -> str:
     lines.extend([
         "",
         "---",
-        f"注：完整交互式筛选看板、矢量图表与可编辑 Office 台账请查看同目录 `.html` 旗舰看板、`.pdf` 与 `.xlsx`/`.docx`/`.pptx` 文件（生成日期：{str(ds.get('generated_at') or '')[:10] or '-'}）。",
+        f"注：完整交互式筛选看板、矢量图表与可编辑 Office 台账请查看同目录 `.html` 交互看板、`.pdf` 与 `.xlsx`/`.docx`/`.pptx` 文件（生成日期：{str(ds.get('generated_at') or '')[:10] or '-'}）。",
     ])
     return "\n".join(lines).rstrip() + "\n"
 

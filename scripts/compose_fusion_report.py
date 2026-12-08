@@ -71,9 +71,10 @@ def generate_deliverables(payload: Dict[str, Any], out_dir: pathlib.Path) -> Lis
     xlsx_path = out_dir / f"供应商准入透明加权打分卡_{safe_name}.xlsx"
     docx_path = out_dir / f"供应商准入评审备忘录_{safe_name}.docx"
     board_path = out_dir / f"供应商准入交互打分看板_{safe_name}.html"
+    board_html = render_supplier_board_html(payload)
+    board_path.write_text(board_html, encoding="utf-8")
+    build_supplier_docx(payload, docx_path, cockpit_html=board_html)
     build_supplier_workbook(payload, xlsx_path)
-    build_supplier_docx(payload, docx_path)
-    board_path.write_text(render_supplier_board_html(payload), encoding="utf-8")
     deliverables = [
         {"kind": "xlsx", "title": "供应商准入透明加权打分卡（4-Sheet Excel）", "path": str(xlsx_path)},
         {"kind": "docx", "title": "供应商准入评审备忘录（Word）", "path": str(docx_path)},
@@ -142,7 +143,7 @@ def main() -> None:
     if args.max_pages is not None and (args.max_pages < 1):
         parser.error("--max-pages 必须为正整数（默认 1）")
 
-    peers = [x.strip() for x in str(args.peer_suppliers or "").split(",") if x.strip()]
+    peers = [x.strip() for x in re.split(r"[,，;；]+", str(args.peer_suppliers or "")) if x.strip()]
     # Default: direct multi-MCP mode (unless legacy flags explicitly request old engine)
     use_direct = not (args.no_direct_mcp or args.reports_dir or args.skills_dir)
     if use_direct:

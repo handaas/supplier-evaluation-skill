@@ -94,7 +94,7 @@ def _compare_profiles(a: Mapping[str, Any], b: Mapping[str, Any], relation_role:
     shared_h = sorted((set(a["holders"]) & set(b["holders"])) - {""})
     if shared_h:
         top_h = shared_h[0]
-        reasons.append(f"共同1–4级股东({top_h} [L{a['holders'][top_h]}/L{b['holders'][top_h]}])")
+        reasons.append(f"共同1–4级股东({top_h}，穿透第{a['holders'][top_h]}/{b['holders'][top_h]}层)")
     shared_e = sorted((set(a["execs"]) & set(b["execs"])) - {""})
     if shared_e:
         reasons.append(f"董监高/法定代表人交叉({ '、'.join(shared_e[:2]) })")
@@ -113,6 +113,241 @@ def _compare_profiles(a: Mapping[str, Any], b: Mapping[str, Any], relation_role:
         "evidence_chain": "；".join(reasons),
         "action": "提请采购内控与审计部门核查关联方利益回避或围串标合规性",
     }
+
+
+def _fmt_capital(val: Any) -> str:
+    if val in (None, "", "-", "—"):
+        return "-"
+    if isinstance(val, Mapping):
+        raw_v = val.get("value")
+        coin = str(val.get("coinType") or val.get("currency") or "").strip()
+        unit = str(val.get("unit") or "").strip()
+        if raw_v in (None, ""):
+            return "-"
+        try:
+            fv = float(str(raw_v).replace(",", ""))
+            if unit:
+                num_txt = f"{int(fv):,}" if fv.is_integer() else f"{fv:,.2f}".rstrip("0").rstrip(".")
+                return f"{coin} {num_txt}{unit}".strip()
+            if fv >= 1e8:
+                return f"{coin} {fv / 1e8:.2f}亿".strip()
+            if fv >= 1e4:
+                return f"{coin} {fv / 1e4:.0f}万".strip()
+            return f"{coin} {fv:.0f}".strip()
+        except (TypeError, ValueError):
+            return f"{coin} {raw_v}{unit}".strip()
+    return _s(val)
+
+
+def _extract_peer_benchmark_raw(
+    peer_name: str,
+    *,
+    base_res: Any,
+    lit_res: Any,
+    xg_res: Any,
+    pen_res: Any,
+    anom_res: Any,
+    mort_res: Any,
+    qual_prof_res: Any,
+    qual_ht_res: Any,
+    fac_prof_res: Any,
+    fac_cap_res: Any,
+    fac_prod_res: Any,
+    ch_ana_res: Any,
+    ch_cust_res: Any,
+    bid_res: Any,
+) -> Dict[str, Any]:
+    """Normalize multi-domain MCP responses for a peer supplier into the shared benchmark input schema."""
+    b = _as_res(base_res) if isinstance(base_res, dict) and "_error" not in base_res else {}
+    info = b.get("base_info") if isinstance(b, dict) and isinstance(b.get("base_info"), dict) else (b if isinstance(b, dict) else {})
+    canon_name = _s(info.get("name") or info.get("entName") or peer_name, peer_name)
+    op_status = _s(info.get("operStatus") or info.get("regStatus") or info.get("enterpriseStatus"), "-")
+    reg_cap = _fmt_capital(info.get("regCapital") or info.get("registeredCapital") or info.get("regCap"))
+    est_date = _s(info.get("establishDate") or info.get("estiblishTime") or info.get("foundTime"), "-")[:10]
+
+    lt = _as_res(lit_res) if isinstance(lit_res, dict) and "_error" not in lit_res else {}
+    lp = lt.get("profile") if isinstance(lt, dict) and isinstance(lt.get("profile"), dict) else (lt if isinstance(lt, dict) else {})
+    hearings = _i(lp.get("caKaitingTotal") or lp.get("courtCount")) or 0
+    judgments = _i(lp.get("jdTotal") or lp.get("judgmentCount")) or 0
+    enforcement = _i(lp.get("enforcementTotal") or lp.get("executedCount")) or 0
+    dishonest = _i(lp.get("edTotal") or lp.get("dishonestCount")) or 0
+    restrictions = _i(lp.get("limitedTotal") or lp.get("limitHighCount")) or len(_first_list(xg_res))
+
+    def _cnt_or_len(res_obj: Any) -> int:
+        o = _as_res(res_obj) if isinstance(res_obj, dict) and "_error" not in res_obj else {}
+        if isinstance(o, dict) and o.get("total") is not None:
+            iv = _i(o.get("total"))
+            if iv is not None:
+                return iv
+        return len(_first_list(res_obj))
+
+    penalties = _cnt_or_len(pen_res)
+    anomalies = _cnt_or_len(anom_res)
+    mortgages = _cnt_or_len(mort_res)
+
+    qp = _as_res(qual_prof_res) if isinstance(qual_prof_res, dict) and "_error" not in qual_prof_res else {}
+    cert_total = _i(qp.get("total") or qp.get("certCount") or qp.get("qualCount")) if isinstance(qp, dict) else None
+    ht_rows = _first_list(qual_ht_res)
+
+    fp = _as_res(fac_prof_res) if isinstance(fac_prof_res, dict) and "_error" not in fac_prof_res else {}
+    fc = _as_res(fac_cap_res) if isinstance(fac_cap_res, dict) and "_error" not in fac_cap_res else {}
+    fprod = _as_res(fac_prod_res) if isinstance(fac_prod_res, dict) and "_error" not in fac_prod_res else {}
+    fp_d = fp if isinstance(fp, dict) else {}
+    fc_d = fc if isinstance(fc, dict) else {}
+    fprod_d = fprod if isinstance(fprod, dict) else {}
+    factory_lines = _s(fc_d.get("productionLineCount") or fc_d.get("lineCount") or fp_d.get("productionLineCount"), "-")
+    factory_products = _i(fprod_d.get("productCount") or fprod_d.get("mainProductCount") or fprod_d.get("total")) or len(_first_list(fac_prod_res))
+    factory_workers = _s(fp_d.get("factoryScale") or fc_d.get("workerCount") or fp_d.get("staffSize"), "-")
+    factory_equip = _s(fc_d.get("mainEquipment") or fc_d.get("equipment"), "-")
+    iso_cert = _s(fc_d.get("managementCertification") or fp_d.get("certification") or fc_d.get("qualityCert"), "-")
+
+    ch_a = _as_res(ch_ana_res) if isinstance(ch_ana_res, dict) and "_error" not in ch_ana_res else {}
+    ch_nodes = 0
+    if isinstance(ch_a, dict):
+        for k in ("channelCount", "total", "customerCount", "supplierCount", "dealerCount"):
+            iv = _i(ch_a.get(k))
+            if iv:
+                ch_nodes = max(ch_nodes, iv)
+    cust_rows = _first_list(ch_cust_res)
+    bid_rows = _first_list(bid_res)
+    dedup_bids = list({(x.get("biddingId") or x.get("title") or idx): x for idx, x in enumerate(bid_rows)}.values())
+
+    return {
+        "name": canon_name,
+        "is_primary": False,
+        "dry_run": False,
+        "operating_status": op_status,
+        "registered_capital": reg_cap,
+        "establish_date": est_date,
+        "hitech_count": len(ht_rows),
+        "cert_total": cert_total,
+        "iso_cert": iso_cert,
+        "hearings_count": hearings,
+        "judgments_count": judgments,
+        "enforcement_count": enforcement,
+        "dishonest_count": dishonest,
+        "restriction_count": restrictions,
+        "penalties_count": penalties,
+        "anomalies_count": anomalies,
+        "serious_violation_count": 0,
+        "bankruptcy_count": 0,
+        "tax_arrear_count": 0,
+        "mortgages_count": mortgages,
+        "factory_lines": factory_lines,
+        "factory_products": factory_products,
+        "factory_workers": factory_workers,
+        "factory_equipment": factory_equip,
+        "channel_nodes": ch_nodes,
+        "customers_count": len(cust_rows),
+        "bidding_count": len(dedup_bids),
+        "recruitment_jobs": 0,
+    }
+
+
+_FULL_NAME_HINTS = ("公司", "集团", "有限", "院", "厂", "中心", "事务所", "合作社", "合伙")
+
+
+async def _resolve_peer_names(client: MultiMcpClient, peer_suppliers: Sequence[str], primary_name: str) -> List[str]:
+    clean_peers: List[str] = []
+    seen: set[str] = {primary_name}
+    to_resolve: List[tuple[int, str]] = []
+    raw_list: List[str] = []
+    for p in peer_suppliers:
+        ps = str(p or "").strip()
+        if not ps or ps in seen:
+            continue
+        seen.add(ps)
+        raw_list.append(ps)
+        if not any(h in ps for h in _FULL_NAME_HINTS):
+            to_resolve.append((len(raw_list) - 1, ps))
+    if to_resolve:
+        calls = [
+            (f"res_{idx}", "enterprise", "enterprise_get_keyword_search", {"matchKeyword": kw, "pageSize": 3})
+            for idx, kw in to_resolve
+        ]
+        res_map = await client.call_many(calls)
+        for idx, kw in to_resolve:
+            rows = _first_list(res_map.get(f"res_{idx}"))
+            if rows:
+                cand = _s(rows[0].get("name") or rows[0].get("entName"), kw)
+                if cand and cand != "-" and cand != primary_name:
+                    raw_list[idx] = cand
+    for nm in raw_list:
+        if nm and nm not in clean_peers and nm != primary_name:
+            clean_peers.append(nm)
+    return clean_peers[:8]
+
+
+async def _collect_peer_benchmarks_with_client(
+    client: MultiMcpClient,
+    peer_names: Sequence[str],
+    existing_base_map: Optional[Mapping[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    if not peer_names:
+        return []
+    existing_base_map = existing_base_map or {}
+    await client.warmup(["enterprise", "risk", "qualification", "factory", "channel", "bidding"])
+    calls: list[tuple[str, str, str, Dict[str, Any]]] = []
+    for idx, pname in enumerate(peer_names):
+        mk = {"matchKeyword": pname, "keywordType": "name"}
+        if pname not in existing_base_map:
+            calls.append((f"pb_base_{idx}", "enterprise", "enterprise_get_enterprise_base_info", {"keyword": pname}))
+        calls.extend([
+            (f"pb_lit_{idx}", "risk", "risk_insight_litigation_risk_profile", mk),
+            (f"pb_xg_{idx}", "risk", "risk_insight_consumption_restrictions", {**mk, "pageIndex": 1, "pageSize": 5}),
+            (f"pb_pen_{idx}", "risk", "risk_insight_penalties", mk),
+            (f"pb_anom_{idx}", "risk", "risk_insight_business_anomalies", mk),
+            (f"pb_mort_{idx}", "risk", "risk_insight_chattel_mortgage", mk),
+            (f"pb_qp_{idx}", "qualification", "qualification_bigdata_qualification_certificate_profile", mk),
+            (f"pb_qht_{idx}", "qualification", "qualification_bigdata_hitech_enterprise_cert", {**mk, "pageIndex": 1, "pageSize": 10}),
+            (f"pb_fp_{idx}", "factory", "factory_insight_factory_profile", mk),
+            (f"pb_fc_{idx}", "factory", "factory_insight_factory_capabilities", mk),
+            (f"pb_fprod_{idx}", "factory", "factory_insight_factory_product_stats", mk),
+            (f"pb_cha_{idx}", "channel", "channel_insight_channel_analysis", mk),
+            (f"pb_chc_{idx}", "channel", "channel_insight_enterprise_customers", {**mk, "pageIndex": 1, "pageSize": 10}),
+            (f"pb_bid_{idx}", "bidding", "bid_bigdata_bidding_info", {**mk, "pageIndex": 1, "pageSize": 10}),
+        ])
+    pb_res = await client.call_many(calls) if calls else {}
+    out: List[Dict[str, Any]] = []
+    for idx, pname in enumerate(peer_names):
+        base_r = existing_base_map.get(pname) if pname in existing_base_map else pb_res.get(f"pb_base_{idx}")
+        out.append(
+            _extract_peer_benchmark_raw(
+                pname,
+                base_res=base_r,
+                lit_res=pb_res.get(f"pb_lit_{idx}"),
+                xg_res=pb_res.get(f"pb_xg_{idx}"),
+                pen_res=pb_res.get(f"pb_pen_{idx}"),
+                anom_res=pb_res.get(f"pb_anom_{idx}"),
+                mort_res=pb_res.get(f"pb_mort_{idx}"),
+                qual_prof_res=pb_res.get(f"pb_qp_{idx}"),
+                qual_ht_res=pb_res.get(f"pb_qht_{idx}"),
+                fac_prof_res=pb_res.get(f"pb_fp_{idx}"),
+                fac_cap_res=pb_res.get(f"pb_fc_{idx}"),
+                fac_prod_res=pb_res.get(f"pb_fprod_{idx}"),
+                ch_ana_res=pb_res.get(f"pb_cha_{idx}"),
+                ch_cust_res=pb_res.get(f"pb_chc_{idx}"),
+                bid_res=pb_res.get(f"pb_bid_{idx}"),
+            )
+        )
+    return out
+
+
+async def _probe_peer_benchmarks_only_async(enterprise: str, peer_suppliers: Sequence[str]) -> List[Dict[str, Any]]:
+    async with MultiMcpClient() as client:
+        await client.warmup(["enterprise", "risk", "qualification", "factory", "channel", "bidding"])
+        resolved_peers = await _resolve_peer_names(client, peer_suppliers, enterprise)
+        return await _collect_peer_benchmarks_with_client(client, resolved_peers)
+
+
+def probe_peer_benchmarks(enterprise: str, peer_suppliers: Sequence[str]) -> List[Dict[str, Any]]:
+    """Collect comparable public metrics for peer suppliers even when deep conflict probe is disabled."""
+    if not peer_suppliers:
+        return []
+    try:
+        return asyncio.run(_probe_peer_benchmarks_only_async(enterprise, peer_suppliers))
+    except Exception:
+        return []
 
 
 async def _probe_supplier_async(
@@ -141,20 +376,24 @@ async def _probe_supplier_async(
             "status": _s(inv.get("经营状态") or inv.get("operStatus")),
         })
 
-    compare_targets: List[tuple[str, str]] = []
-    seen_c: set[str] = {enterprise}
-    if buyer_company and buyer_company.strip() and buyer_company.strip() not in seen_c:
-        bc = buyer_company.strip()
-        seen_c.add(bc)
-        compare_targets.append((bc, "招标/采购甲方"))
-    for p in peer_suppliers:
-        ps = str(p or "").strip()
-        if ps and ps not in seen_c and len(compare_targets) < min(max_entities, 7):
-            seen_c.add(ps)
-            compare_targets.append((ps, "指定竞标/同行供应商"))
-
     async with MultiMcpClient() as client:
-        await client.warmup(["enterprise", "risk", "bidding", "qualification", "channel"])
+        warmup_domains = ["enterprise", "risk", "bidding", "qualification", "channel"]
+        if peer_suppliers:
+            warmup_domains.append("factory")
+        await client.warmup(warmup_domains)
+
+        resolved_peers = await _resolve_peer_names(client, peer_suppliers, enterprise) if peer_suppliers else []
+        compare_targets: List[tuple[str, str]] = []
+        seen_c: set[str] = {enterprise}
+        if buyer_company and buyer_company.strip() and buyer_company.strip() not in seen_c:
+            bc = buyer_company.strip()
+            seen_c.add(bc)
+            compare_targets.append((bc, "招标/采购甲方"))
+        for ps in resolved_peers:
+            if ps and ps not in seen_c and len(compare_targets) < min(max_entities, 8):
+                seen_c.add(ps)
+                compare_targets.append((ps, "指定竞标/同行供应商"))
+
         calls: list[tuple[str, str, str, Dict[str, Any]]] = [
             ("s_base", "enterprise", "enterprise_get_enterprise_base_info", {"keyword": enterprise}),
             ("s_g4", "enterprise", "enterprise_get_four_level_graph", {"matchKeyword": enterprise, "keywordType": "name"}),
@@ -198,11 +437,17 @@ async def _probe_supplier_async(
         cmp_res = await client.call_many(cmp_calls) if cmp_calls else {}
 
         conflict_links: List[Dict[str, str]] = []
+        base_by_name: Dict[str, Any] = {}
         for idx, (cname, crole) in enumerate(compare_targets):
+            base_by_name[cname] = cmp_res.get(f"cmp_b_{idx}")
             c_prof = _extract_profile(cname, cmp_res.get(f"cmp_b_{idx}"), cmp_res.get(f"cmp_g4_{idx}"), cmp_res.get(f"cmp_p_{idx}"))
             hit = _compare_profiles(sup_prof, c_prof, crole)
             if hit:
                 conflict_links.append(hit)
+
+        peer_benchmarks: List[Dict[str, Any]] = []
+        if resolved_peers:
+            peer_benchmarks = await _collect_peer_benchmarks_with_client(client, resolved_peers, existing_base_map=base_by_name)
 
         sub_contagion: List[Dict[str, Any]] = []
         for idx, sub in enumerate(sub_targets):
@@ -252,6 +497,7 @@ async def _probe_supplier_async(
         "subsidiary_contagion": sub_contagion,
         "qual_summary": qual_summary,
         "bidding_summary": bidding_summary,
+        "peer_benchmarks": peer_benchmarks,
         "errors": errors,
     }
 
@@ -340,7 +586,7 @@ def _dry_run_supplier_forensics(enterprise: str, buyer_company: str = "") -> Dic
             "top_buyers": f"{buyer_lbl}(3次)、示例集团采购中心(2次)",
         },
         "probe_errors": [],
-        "methodology": "【样例演练】结合 L3 履约承压信号交叉核验与 L4 采购方利益冲突/同行疑似陪标穿透、资质与中标历史核查；保留采购委员会人工打分权。",
+        "methodology": "【样例演练】结合履约承压信号交叉核验与采购方利益冲突/同行疑似陪标穿透、资质与中标历史核查；保留采购委员会人工打分权。",
     }
 
 
@@ -414,5 +660,5 @@ def build_supplier_forensics(
         "qual_summary": qual_summary,
         "bidding_summary": bid_summary,
         "probe_errors": list(probe_result.get("errors") or []),
-        "methodology": "结合 L3 履约压力交叉检查与 L4 采购方利益关联/同行疑似陪标穿透、资质证书及招投标履历核查；不生成系统替代表决分，评审打分权完全保留予采购委员会。",
+        "methodology": "结合履约压力交叉检查与采购方利益关联/同行疑似陪标穿透、资质证书及招投标履历核查；不生成系统替代表决分，评审打分权完全保留予采购委员会。",
     }

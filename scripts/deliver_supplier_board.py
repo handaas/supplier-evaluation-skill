@@ -10,10 +10,21 @@ from typing import Any, Dict, List, Mapping
 from static_charts import embed_static_charts
 from supplier_eval_model import build_supplier_scorecard_model
 from supplier_forensics import build_supplier_forensics
+from v2_visual_kit import sanitize_scope_copy
 
 
 def _esc(val: Any) -> str:
-    return html.escape("" if val is None else str(val), quote=True)
+    return html.escape("" if val is None else sanitize_scope_copy(val), quote=True)
+
+
+def _num_val(val: Any) -> float | None:
+    if val in (None, "", "-", "—") or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip().replace(",", "").rstrip("%")
+    m = __import__("re").search(r"-?\d+(?:\.\d+)?", s)
+    return float(m.group(0)) if m else None
 
 
 def _chart_block(title: str, chart_type: str, spec: Dict[str, Any]) -> str:
@@ -68,7 +79,7 @@ def render_supplier_board_html(payload: Mapping[str, Any]) -> str:
     f_title = (
         "深度尽调排查：履约压力测试 · 资质履历 · 采购方冲突与同行陪标穿透"
         if deep_on
-        else "深度尽调排查：履约压力测试与资源核验（L3）"
+        else "深度尽调排查：履约压力测试与资源核验"
     )
     forensic_panel_html = f"""
   <section class="card">
@@ -85,8 +96,25 @@ def render_supplier_board_html(payload: Mapping[str, Any]) -> str:
 
     criteria = list(model.get("criteria") or [])
     risk_rows = list(model.get("risk_rows") or [])
+    peer_comp = list(model.get("peer_comparison") or core.get("peer_comparison") or [])
     weight_chart_data = [{"name": str(c.get("dimension") or ""), "value": round(float(c.get("weight") or 0) * 100)} for c in criteria]
-    risk_pairs = [(str(r.get("风险维度") or ""), float(r.get("记录数"))) for r in risk_rows if isinstance(r.get("记录数"), (int, float))]
+    risk_pairs: List[tuple[str, float]] = []
+    seen_rdims: set[str] = set()
+    for r in risk_rows:
+        rdim = str(r.get("风险维度") or "").strip()
+        nv = _num_val(r.get("记录数"))
+        if rdim and nv is not None and rdim not in seen_rdims:
+            seen_rdims.add(rdim)
+            risk_pairs.append((rdim, nv))
+    if len(risk_pairs) < 3:
+        for v in (model.get("veto_checks") or []):
+            item_lbl = str(v.get("item") or "").strip()
+            if not item_lbl or "主体身份" in item_lbl or item_lbl in seen_rdims:
+                continue
+            nv = _num_val(v.get("value"))
+            if nv is not None:
+                seen_rdims.add(item_lbl)
+                risk_pairs.append((item_lbl, nv))
 
     chart_blocks: List[str] = []
     if weight_chart_data:
@@ -105,18 +133,65 @@ def render_supplier_board_html(payload: Mapping[str, Any]) -> str:
                 {"type": "bar", "orient": "h", "names": [p[0] for p in risk_pairs][::-1], "values": [p[1] for p in risk_pairs][::-1]},
             )
         )
-    if not chart_blocks:
-        qr = (payload.get("data_source") or {}).get("quality_report") or {}
-        cov = int(qr.get("coverage_pct") or 0)
-        pop, tot = qr.get("populated_sections", 0), qr.get("total_sections", 0)
+    if len(peer_comp) >= 2:
+        p_rev = list(peer_comp)[::-1]
         chart_blocks.append(
             _chart_block(
-                "供应商维度证据覆盖度（仅作客观证据展示）",
+                "多候选供应商综合评分横向对比（同口径基准参考）",
+                "bar",
+                {
+                    "type": "bar",
+                    "orient": "h",
+                    "names": [str(p.get("name") or "-")[:16] for p in p_rev],
+                    "values": [float(p.get("weighted_score") or 0) for p in p_rev],
+                },
+            )
+        )
+    qr = (payload.get("data_source") or {}).get("quality_report") or {}
+    cov = int(qr.get("coverage_pct") or 0)
+    pop, tot = qr.get("populated_sections", 0), qr.get("total_sections", 0)
+    if len(chart_blocks) < 3 or tot > 0:
+        chart_blocks.append(
+            _chart_block(
+                "供应商多维公开证据覆盖度（缺项须现场核验）",
                 "gauge",
                 {"type": "gauge", "value": cov, "max": 100, "level": f"覆盖 {cov}%（{pop}/{tot} 节）"},
             )
         )
     charts_html = f'<div class="chart-grid">{"".join(chart_blocks)}</div>'
+
+    peer_panel_html = ""
+    if len(peer_comp) >= 2:
+        peer_trs = "".join(
+            f'<tr class="{"peer-veto" if p.get("veto_triggered") else ("peer-primary" if p.get("is_primary") else "")}">'
+            f'<td><strong>{_esc(p.get("rank"))}</strong></td>'
+            f'<td><span class="badge">{_esc(p.get("role"))}</span></td>'
+            f'<td><strong>{_esc(p.get("name"))}</strong></td>'
+            f'<td><strong>{_esc(p.get("weighted_score_display"))}</strong></td>'
+            f'<td><span class="badge {"veto-hit" if p.get("veto_triggered") else "veto-ok"}">{_esc(p.get("veto_status"))}</span></td>'
+            f'<td>{_esc(p.get("registered_capital"))}</td>'
+            f'<td>{_esc(p.get("hitech_cert_display"))}</td>'
+            f'<td>{_esc(p.get("litigation_display"))}</td>'
+            f'<td>{_esc(p.get("factory_channel_display"))}</td>'
+            f'<td><strong>{_esc(p.get("recommendation"))}</strong></td></tr>'
+            for p in peer_comp
+        )
+        peer_panel_html = f"""
+  <section class="card" id="peer-comparison">
+    <div class="panel-title"><span>多候选供应商横向比选总表（共 {len(peer_comp)} 家 · 同口径 6 维加权基准 + 红线一票否决）</span></div>
+    <div class="kpi-strip">
+      <div>参与横向比选主体：<strong>{len(peer_comp)} 家</strong></div>
+      <div>红线门禁通过：<strong>{sum(1 for p in peer_comp if not p.get('veto_triggered'))} 家</strong></div>
+      <div>触发一票否决：<strong>{sum(1 for p in peer_comp if p.get('veto_triggered'))} 家</strong></div>
+      <div>当前综合排序第一：<strong>{_esc(peer_comp[0].get('name'))}（{_esc(peer_comp[0].get('weighted_score'))} 分）</strong></div>
+    </div>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead><tr><th>排名</th><th>角色</th><th>供应商名称</th><th>加权基准总分</th><th>红线一票否决结果</th><th>注册资本</th><th>高新 / 资质证书</th><th>司法涉诉计数</th><th>工厂产线 / 渠道信号</th><th>比选建议</th></tr></thead>
+        <tbody>{peer_trs}</tbody>
+      </table>
+    </div>
+  </section>"""
 
     veto_html = "".join(
         f'<div class="veto-card {"veto-hit" if v.get("triggered") else ("veto-warn" if "核验" in str(v.get("status")) else "veto-ok")}">'
@@ -176,6 +251,8 @@ table{{width:100%;border-collapse:collapse;font-size:12px;}} th{{background:var(
 td{{padding:8px 10px;border-bottom:1px solid var(--border);vertical-align:top;}}
 input,select{{padding:4px 7px;border:1px solid var(--border);border-radius:6px;background:var(--card);color:var(--ink);font-size:12px;}}
 .badge{{display:inline-block;padding:2px 8px;border-radius:999px;background:var(--badge);color:var(--badge-fg);font-size:11px;font-weight:600;}}
+tr.peer-primary{{background:rgba(2,132,199,.07);}}
+tr.peer-veto{{background:var(--red-bg);}}
 @media print{{.actions{{display:none !important;}}}}
 </style>
 </head>
@@ -194,6 +271,7 @@ input,select{{padding:4px 7px;border:1px solid var(--border);border-radius:6px;b
 <main class="wrap">
   <div class="notice"><strong>防幻觉与审厂边界：</strong>{_esc(model.get('banner_note'))} {_esc(model.get('methodology_note'))}</div>
   {charts_html}
+  {peer_panel_html}
   <section class="card"><div class="panel-title">红线一票否决门禁卡</div><div class="veto-grid">{veto_html}</div></section>
   {forensic_panel_html}
   <section class="card">

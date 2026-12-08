@@ -12,13 +12,16 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
-from supplier_eval_model import build_supplier_scorecard_model
+from supplier_eval_model import PEER_RUBRIC_WEIGHTS, build_supplier_scorecard_model
 from supplier_forensics import build_supplier_forensics
+from v2_visual_kit import sanitize_scope_copy
 
 
 def _safe_excel(val: Any) -> Any:
-    if isinstance(val, str) and len(val) > 1 and val[0] in ("=", "+", "-", "@"):
-        return "'" + val
+    if isinstance(val, str):
+        if len(val) > 1 and val[0] in ("=", "+", "-", "@"):
+            return "'" + sanitize_scope_copy(val)
+        return sanitize_scope_copy(val)
     return val
 
 
@@ -119,7 +122,7 @@ def _write_table(
             elif isinstance(val, (list, tuple)):
                 cell_val = "、".join(str(x) for x in val if x not in (None, "", [], {})) or "-"
             else:
-                cell_val = val if val is not None else ""
+                cell_val = sanitize_scope_copy(val) if (isinstance(val, str) and not val.startswith("=")) else (val if val is not None else "")
             cell = ws.cell(cur, c_i, cell_val)
             txt = str(cell.value)
             if status_col == c_i:
@@ -252,7 +255,7 @@ def build_supplier_workbook(payload: Mapping[str, Any], output_path: str | pathl
     ws3.cell(r, 1, "二、风险维度分项计次").font = _SEC_FONT
     r += 1
     rd_rows = [[x.get("风险维度"), x.get("记录数")] for x in (model.get("risk_rows") or [])]
-    _write_table(ws3, r, ["风险维度", "上游记录数"], rd_rows, [26, 18], center_cols={2})
+    _write_table(ws3, r, ["风险维度", "公开记录数"], rd_rows, [26, 18], center_cols={2})
     ws3.freeze_panes = "A5"
 
     # Sheet 4: 产能产线与渠道供货线索
@@ -272,7 +275,7 @@ def build_supplier_workbook(payload: Mapping[str, Any], output_path: str | pathl
     _write_table(ws4, r, ["编号", "审计领域", "现场审核要点", "关联公开线索"], fa_rows, [12, 20, 46, 36], wrap_cols={3, 4}, center_cols={1})
     ws4.freeze_panes = "A5"
 
-    # Sheet 5: 履约压力测试与隐性关联排查（L4 关闭时彻底隐藏冲突/标讯/子公司传导子表）
+    # Sheet 5: 履约压力测试与隐性关联排查
     core = payload.get("core_analysis") or {}
     forensics = core.get("supplier_forensics") or build_supplier_forensics(
         model, report=payload, dry_run=bool((payload.get("data_source") or {}).get("dry_run"))
@@ -293,11 +296,11 @@ def build_supplier_workbook(payload: Mapping[str, Any], output_path: str | pathl
     r = _banner(
         ws5,
         5,
-        f"{model['subject_name']} · 供应商履约压力测试" + ("、资质中标履历及关联冲突排查" if deep_on else "（L3）"),
-        str(forensics.get("methodology") or "评审打分权仍由采购委员会保留于 Sheet2 E列。"),
+        f"{model['subject_name']} · 供应商履约压力测试" + ("、资质中标履历及关联冲突排查" if deep_on else ""),
+        sanitize_scope_copy(forensics.get("methodology") or "评审打分权仍由采购委员会保留于 Sheet2 E列。"),
     )
 
-    ws5.cell(r, 1, "一、履约承压测试与资源匹配排查（L3）").font = _SEC_FONT
+    ws5.cell(r, 1, "一、履约承压测试与资源匹配排查").font = _SEC_FONT
     r += 1
     s_rows = [
         [_safe_excel(s.get("dimension")), _safe_excel(s.get("severity")), _safe_excel(s.get("signal_a")), _safe_excel(s.get("signal_b")), _safe_excel(s.get("audit_action"))]
@@ -307,9 +310,9 @@ def build_supplier_workbook(payload: Mapping[str, Any], output_path: str | pathl
 
     if deep_on:
         sec2_title = (
-            f"二、采购方利益冲突与同行疑似陪标关联排查（L4 已穿透 {fkpis.get('probed_entities', 0)} 家实体）"
+            f"二、采购方利益冲突与同行疑似陪标关联排查（已穿透 {fkpis.get('probed_entities', 0)} 家实体）"
             if buyer_on
-            else f"二、历史合作甲方与同行疑似关联排查（L4 已穿透 {fkpis.get('probed_entities', 0)} 家实体）"
+            else f"二、历史合作甲方与同行疑似关联排查（已穿透 {fkpis.get('probed_entities', 0)} 家实体）"
         )
         ws5.cell(r, 1, sec2_title).font = _SEC_FONT
         r += 1
@@ -335,6 +338,81 @@ def build_supplier_workbook(payload: Mapping[str, Any], output_path: str | pathl
         ]
         _write_table(ws5, r, ["核心被投子公司", "持股比例", "经营状态", "风险评分", "司法/执行红线暴露"], sub_rows, [32, 16, 16, 14, 52], wrap_cols={1, 5}, center_cols={2, 3, 4}, status_col=3)
     ws5.freeze_panes = "A5"
+
+    # Dedicated Sheet: 多候选供应商横向比选总表 (when --peer-suppliers is provided)
+    peer_comp = list(model.get("peer_comparison") or core.get("peer_comparison") or [])
+    if len(peer_comp) >= 2:
+        ws_cmp = wb.create_sheet("多候选供应商横向比选总表")
+        r_c = _banner(
+            ws_cmp,
+            16,
+            f"{model['subject_name']} 等 {len(peer_comp)} 家候选供应商横向比选总表",
+            "按同一 6 维加权基准规则（司法合规30%·资本资信15%·高新资质20%·工厂产线15%·渠道标讯10%·稳健活力10%）与一票否决门禁横向对比；D列为动态加权公式，终评须结合现场审厂。",
+        )
+        headers_cmp = [
+            "排名", "角色", "供应商名称", "加权基准总分", "红线一票否决结果",
+            "注册资本", "高新/资质证书", "司法涉诉计数", "工厂产线/渠道信号", "比选建议",
+            "司法合规(30%)", "资本资信(15%)", "高新资质(20%)", "工厂产线(15%)", "渠道标讯(10%)", "稳健活力(10%)",
+        ]
+        widths_cmp = [10, 14, 30, 14, 26, 18, 24, 28, 34, 18, 13, 13, 13, 13, 13, 13]
+        ws_cmp.row_dimensions[r_c].height = 28
+        for idx, (h, w) in enumerate(zip(headers_cmp, widths_cmp), start=1):
+            ws_cmp.column_dimensions[get_column_letter(idx)].width = w
+            c = ws_cmp.cell(r_c, idx, h)
+            c.fill = _NAVY_FILL
+            c.font = _HEADER_FONT
+            c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            c.border = _BORDER
+        cur_r = r_c + 1
+        for p_idx, p in enumerate(peer_comp):
+            sub = p.get("sub_scores") or {}
+            vetoed = bool(p.get("veto_triggered"))
+            zebra = p_idx % 2 == 1
+            formula_total = f"=ROUND(K{cur_r}*0.30+L{cur_r}*0.15+M{cur_r}*0.20+N{cur_r}*0.15+O{cur_r}*0.10+P{cur_r}*0.10,1)"
+            row_vals = [
+                p.get("rank", f"第 {p_idx + 1} 名"),
+                p.get("role", "候选对比商"),
+                _safe_excel(p.get("name", "-")),
+                formula_total,
+                _safe_excel(p.get("veto_status", "-")),
+                _safe_excel(p.get("registered_capital", "-")),
+                _safe_excel(p.get("hitech_cert_display", "-")),
+                _safe_excel(p.get("litigation_display", "-")),
+                _safe_excel(p.get("factory_channel_display", "-")),
+                _safe_excel(p.get("recommendation", "-")),
+                float(sub.get("compliance_credit", 0)),
+                float(sub.get("capital_tenure", 0)),
+                float(sub.get("qualification", 0)),
+                float(sub.get("factory_capacity", 0)),
+                float(sub.get("channel_bidding", 0)),
+                float(sub.get("stability", 0)),
+            ]
+            max_ln = 1
+            for c_i, val in enumerate(row_vals, start=1):
+                cell = ws_cmp.cell(cur_r, c_i, val)
+                if c_i in (5, 10) and vetoed:
+                    cell.fill = _RED_FILL
+                    cell.font = _BOLD_FONT
+                elif c_i in (5, 10) and not vetoed and p_idx == 0:
+                    cell.fill = _GOOD_FILL
+                    cell.font = _BOLD_FONT
+                elif vetoed:
+                    cell.fill = _RED_FILL
+                    cell.font = _BOLD_FONT if c_i in (1, 3, 4) else _BODY_FONT
+                else:
+                    cell.fill = _ZEBRA_FILL if zebra else _WHITE_FILL
+                    cell.font = _BOLD_FONT if c_i in (1, 3, 4, 10) else _BODY_FONT
+                if c_i == 4 or c_i >= 11:
+                    cell.number_format = "0.0"
+                horiz = "center" if c_i in (1, 2, 4, 5, 10) or c_i >= 11 else "left"
+                wrap = c_i in (3, 5, 7, 8, 9)
+                cell.alignment = Alignment(horizontal=horiz, vertical="top" if wrap else "center", wrap_text=wrap)
+                cell.border = _BORDER
+                if wrap:
+                    max_ln = max(max_ln, _lines(str(val), widths_cmp[c_i - 1]))
+            ws_cmp.row_dimensions[cur_r].height = max(24, min(90, max_ln * 15 + 8))
+            cur_r += 1
+        ws_cmp.freeze_panes = "D5"
 
     out = pathlib.Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
