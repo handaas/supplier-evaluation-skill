@@ -8,12 +8,14 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 _SEV_WEIGHT = {
     "P0红线": 100.0,
     "P0阻断": 100.0,
+    "核心定标": 92.0,
     "高关注": 86.0,
+    "双轨门禁": 84.0,
     "合规核查(控股/管理)": 82.0,
     "合规核查(集团关联)": 74.0,
     "合规核查": 74.0,
     "中关注": 66.0,
-    "核心发现": 58.0,
+    "核心发现": 62.0,
     "样本观察": 48.0,
     "提示参考": 42.0,
 }
@@ -229,6 +231,8 @@ def _extract_findings(report: Mapping[str, Any]) -> List[Dict[str, Any]]:
     core = report.get("core_analysis") or {}
     f = core.get("supplier_forensics") or {}
     sc = core.get("supplier_scorecard") or {}
+    dual = report.get("risk_dual_track") or core.get("risk_dual_track") or {}
+    cert = report.get("cert_expiry") or core.get("cert_expiry") or {}
     gate = _pagination_gate(report)
     out: List[Dict[str, Any]] = []
 
@@ -236,13 +240,48 @@ def _extract_findings(report: Mapping[str, Any]) -> List[Dict[str, Any]]:
     if vetos:
         conf, cs = _detail_conf(0, gate, is_stats=True)
         out.append(_mk(
-            "P0红线", conf, cs, "供应商准入一票否决门禁",
-            f"触发 {len(vetos)} 项准入红线门禁：{'；'.join(str(v.get('item') or v.get('name')) for v in vetos[:3])}",
-            f"当前定性：{sc.get('verdict_level', '-')}",
-            "暂停自动准入流程，由采购合规与法务联合核验结案及履约保障方案后方可特批",
+            "P0红线", conf, cs, "须暂停准入的事项",
+            f"当前存续及近12个月有 {len(vetos)} 项事项须暂停准入：{'；'.join(str(v.get('item') or v.get('name')) for v in vetos[:3])}",
+            "准入核查结果为暂停准入，待采购合规与法务核查。",
+            "暂缓准入。采购合规与法务须核验结案情况和履约保障方案，之后方可提交特批",
+        ))
+    elif dual:
+        conf, cs = _detail_conf(0, gate, is_stats=True)
+        hard_n = int(dual.get("hard_veto_count") or 0)
+        yellow_n = int(dual.get("yellow_light_count") or 0)
+        hist_n = int(dual.get("historical_count") or 0)
+        cur_obs = int(dual.get("current_observe_count") or 0)
+        if yellow_n > 0:
+            y_lbls = "；".join(str(x.get("category") or "") for x in (dual.get("yellow_light_items") or [])[:3])
+            out.append(_mk(
+                "高关注", conf, cs, "附条件考察",
+                f"未发现须暂停准入的事项。当前及近12个月有 {yellow_n} 项事项待核验（{y_lbls}）。12个月以前的已结记录共 {hist_n} 类，供参考",
+                f"以 {dual.get('cutoff_date', '-')} 为界，须暂停准入 {hard_n} 项、需核验 {yellow_n} 项、更早的已结记录 {hist_n} 类",
+                "索取近期事项的整改证明，并设定试用期供货限额",
+            ))
+        else:
+            hist_lbls = "、".join(str(x.get("category") or "") for x in (dual.get("historical_items") or [])[:3]) or "公开记录中未见重大历史风险"
+            out.append(_mk(
+                "双轨门禁", conf, cs, "建议进入现场审核",
+                f"当前存续及近12个月公开记录中，须暂停准入的事项 0 项、需附条件考察的事项 0 项。12个月以前已结记录 {hist_n} 类（{hist_lbls}），供评审参考",
+                f"时间切分点：{dual.get('cutoff_date', '-')} ｜ 近期一般涉诉/公告观察 {cur_obs} 类 ｜ 历史已结 {hist_n} 类",
+                "安排现场审核和样品检测，核实近12个月未决诉讼是否影响供货",
+            ))
+
+    # Certificate Expiry / 断证预警 conclusion
+    cert_alerts = list(cert.get("alerts") or []) if isinstance(cert, Mapping) else []
+    if cert_alerts:
+        conf, cs = _detail_conf(len(cert_alerts), gate, is_l4=True)
+        sev = "高关注" if (cert.get("expiring_90d_count") or cert.get("expired_unrenewed_count")) else "中关注"
+        out.append(_mk(
+            sev, conf, cs, "重要证照到期与续证情况",
+            f"资质认证总览 {cert.get('total_certificates', '-')} 项、企业资质 {cert.get('enterprise_qual_total', 0)} 项，其中 {len(cert_alerts)} 项证照即将到期或未见续证记录：{cert.get('warning_headline', '-')}",
+            f"90日内临期 {cert.get('expiring_90d_count', 0)} 项 ｜ 已过期未见续证 {cert.get('expired_unrenewed_count', 0)} 项（评估基准日 {cert.get('ref_date', '-')}）",
+            str(cert_alerts[0].get("action") or "签约前核验最新高企复审公示/续证回执及实际生产基地排污许可原件"),
         ))
 
     confs = list(f.get("conflict_and_collusion") or [])
+    buyer_checked = str(f.get("buyer_checked") or (report.get("subject") or {}).get("buyer_company") or "").strip()
     if confs:
         conf, cs = _detail_conf(len(confs), gate, is_l4=True)
         out.append(_mk(
@@ -251,12 +290,38 @@ def _extract_findings(report: Mapping[str, Any]) -> List[Dict[str, Any]]:
             f"证据链：{confs[0].get('evidence_chain') or confs[0].get('evidence') or confs[0].get('chain') or '-'}",
             "立即移交内审廉洁合规部门核查采购回避与同行陪标嫌疑",
         ))
+    elif buyer_checked:
+        conf, cs = _detail_conf(1, gate, is_l4=True)
+        out.append(_mk(
+            "核心发现", conf, cs, "采购方利益冲突核验通过",
+            f"已比对采购方「{buyer_checked}」与候选供应商 1–4 级股权、实控人及董监高，剔除港股通/公募基金托管账户后未检出利益冲突",
+            f"累计核查关联实体 {int((f.get('summary_kpis') or {}).get('probed_entities') or 0)} 家，利益冲突命中 0 项",
+            "利益冲突初审通过，可按标准采购回避声明流程进入商务评审",
+        ))
+
+    peers = list(sc.get("peer_comparison") or core.get("peer_comparison") or [])
+    if len(peers) >= 2:
+        conf, cs = _detail_conf(len(peers), gate, is_stats=True)
+        top_p = peers[0]
+        second_p = peers[1]
+        veto_n = sum(1 for p in peers if p.get("veto_triggered"))
+        yellow_p = sum(1 for p in peers if p.get("yellow_triggered"))
+        cert_warn_n = sum(1 for p in peers if (p.get("expiring_90d_count") or p.get("expired_unrenewed_count")))
+        out.append(_mk(
+            "核心定标", conf, cs, "多候选供应商双轨比选与定标建议",
+            f"按统一规则对 {len(peers)} 家候选进行六项加权评分及准入核查：首选「{top_p.get('name')}」（{top_p.get('weighted_score')} 分 · {top_p.get('recommendation')}），二供备选「{second_p.get('name')}」（{second_p.get('weighted_score')} 分 · {second_p.get('recommendation')}）；须暂停准入 {veto_n} 家、附条件考察 {yellow_p} 家、证照即将到期或未见续证 {cert_warn_n} 家",
+            f"分别核查当前及近12个月风险和更早的已结记录，并对比资质数量、证照有效期、工厂产线及权威榜单",
+            "依据多候选横向比选总表优先安排前两名并行驻厂审核并核验临期续证进度，构建「主供+二供」韧性供应格局",
+        ))
 
     stress = list(f.get("stress_checks") or [])
     for st in stress[:2]:
+        dim_txt = str(st.get("dimension") or "")
+        if cert_alerts and ("效期" in dim_txt or "断证" in dim_txt or "续证" in dim_txt):
+            continue
         conf, cs = _detail_conf(0, gate, is_stats=True)
         out.append(_mk(
-            str(st.get("severity") or "中关注"), conf, cs, str(st.get("dimension") or "履约压力核验"),
+            str(st.get("severity") or "中关注"), conf, cs, dim_txt or "履约压力核验",
             f"{st.get('dimension', '履约核验')}：{st.get('signal_b') or st.get('finding') or '-'}",
             f"对照：{st.get('signal_a', '-')}",
             str(st.get("audit_action") or st.get("action") or "在 Excel 透明加权打分卡中补充现场审厂分并核验账期承受能力"),
@@ -267,21 +332,9 @@ def _extract_findings(report: Mapping[str, Any]) -> List[Dict[str, Any]]:
         conf, cs = _detail_conf(len(subs), gate, is_l4=True)
         out.append(_mk(
             "高关注", conf, cs, "供应商关联子公司风险传导",
-            f"穿透 {len(f.get('subsidiary_contagion') or [])} 家子公司，检出 {len(subs)} 家存在司法风险暴露（首家：{subs[0].get('name')}）",
+            f"核查 {len(f.get('subsidiary_contagion') or [])} 家子公司，发现 {len(subs)} 家有相关司法记录（首家：{subs[0].get('name')}）",
             f"暴露信号：{subs[0].get('risk_flags', '-')}",
             "确认实际签约及生产交付主体与涉诉子公司法律隔离，并在合同中增设连带违约保护条款",
-        ))
-
-    peers = list(sc.get("peer_comparison") or core.get("peer_comparison") or [])
-    if len(peers) >= 2:
-        conf, cs = _detail_conf(len(peers), gate, is_stats=True)
-        top_p = peers[0]
-        veto_n = sum(1 for p in peers if p.get("veto_triggered"))
-        out.append(_mk(
-            "核心发现", conf, cs, "多候选供应商横向比选结论",
-            f"共完成 {len(peers)} 家候选供应商同口径比选，首推「{top_p.get('name')}」（基准分 {top_p.get('weighted_score')} 分，{top_p.get('veto_status')}），红线触发 {veto_n} 家",
-            "按同一 6 维加权基准规则与一票否决门禁横向对比注册资本、高新/资质数、司法涉诉与工厂渠道信号",
-            "依据多候选供应商横向比选总表优先安排前两名入围驻厂审核，红线触发主体暂缓准入",
         ))
 
     qs = f.get("qual_summary") or {}
@@ -296,10 +349,10 @@ def _extract_findings(report: Mapping[str, Any]) -> List[Dict[str, Any]]:
         else:
             cust_disp = "-"
         out.append(_mk(
-            "核心发现", conf, cs, "资质与历史中标履约背书",
-            f"核验高企认证 {qs.get('hitech_count', 0)} 条，近样本招投标 {bs.get('bid_count', 0)} 条，代表下游客户涵盖：{cust_disp}",
+            "核心发现", conf, cs, "资质体系与历史中标履约背书",
+            f"认证总览 {qs.get('cert_total', '-')} 项、高企认证 {qs.get('hitech_count', 0)} 条（有效 {qs.get('hitech_active_count', 0)} 项）、企业资质 {qs.get('enterprise_qual_total', 0)} 项、近样本招投标 {bs.get('bid_count', 0)} 条，代表下游客户涵盖：{cust_disp}",
             f"核查关联主体 {int((f.get('summary_kpis') or {}).get('probed_entities') or 0)} 家，利益冲突 {len(confs)} 条",
-            "结合 Excel 可编辑透明加权打分卡完成现场审厂、打样验收与账期条款敲定",
+            "结合 6 维加权评估框架完成现场审厂、打样验收与账期条款敲定",
         ))
     return out
 

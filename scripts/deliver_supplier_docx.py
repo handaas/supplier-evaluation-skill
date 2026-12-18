@@ -30,6 +30,10 @@ from docx.shared import Cm, Pt, RGBColor
 
 from deliver_supplier_board import render_supplier_board_html
 from supplier_eval_model import build_supplier_scorecard_model
+from supplier_report_language import (
+    present_supplier_certificates, present_supplier_forensics, present_supplier_model,
+    supplier_admission_label, supplier_report_phrase,
+)
 from supplier_forensics import build_supplier_forensics
 from v2_visual_kit import (
     DOMAIN_GLOSSARY,
@@ -114,6 +118,7 @@ def _clean_text(val: Any, default: str = "-") -> str:
         return default
     raw = _fmt_nested(val)
     txt = sanitize_scope_copy(raw)
+    txt = re.sub(r"\*\*([^*]+?)\*\*", r"\1", txt)
     txt = re.sub(r"\s+", " ", txt).strip()
     return txt or default
 
@@ -501,6 +506,10 @@ def _build_cover_bg_svg() -> str:
     )
 
 
+from chart_evidence import bind_chart_sources, launch_chart_browser
+
+
+@bind_chart_sources
 def _rasterize_svgs_to_png_bytes(items: Sequence[Tuple[str, str, int]]) -> Dict[str, bytes]:
     """Batch-render (key, svg_str, css_width_px) into 2x Retina PNG bytes in ONE Playwright pass."""
     if not items:
@@ -520,7 +529,7 @@ def _rasterize_svgs_to_png_bytes(items: Sequence[Tuple[str, str, int]]) -> Dict[
     doc_html = (
         "<!doctype html><html><head><meta charset='utf-8'><style>"
         "body{margin:0;padding:12px;background:#ffffff;"
-        "font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;}"
+        "font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC','Noto Sans SC','Source Han Sans SC','WenQuanYi Micro Hei',sans-serif;}"
         ".svg-wrap{margin-bottom:16px;}"
         ".svg-wrap svg{display:block;width:100%;height:auto;}"
         "</style></head><body>" + "".join(blocks) + "</body></html>"
@@ -532,10 +541,7 @@ def _rasterize_svgs_to_png_bytes(items: Sequence[Tuple[str, str, int]]) -> Dict[
 
     png_map: Dict[str, bytes] = {}
     with sync_playwright() as p:
-        try:
-            browser = p.chromium.launch(channel="chrome", headless=True)
-        except Exception:
-            browser = p.chromium.launch(headless=True)
+        browser = launch_chart_browser(p)
         try:
             ctx = browser.new_context(viewport={"width": 1080, "height": 1400}, device_scale_factor=2)
             page = ctx.new_page()
@@ -667,7 +673,7 @@ def _add_cover_page(
     p_cat = doc.add_paragraph()
     p_cat.paragraph_format.space_before = Pt(0)
     p_cat.paragraph_format.space_after = Pt(0)
-    _style_run(p_cat.add_run("供应商准入评估与履约压测 · 专项决策报告"), size=11.5, bold=True, color=_COVER_GOLD_LIGHT)
+    _style_run(p_cat.add_run("供应商准入及履约能力评估"), size=11.5, bold=True, color=_COVER_GOLD_LIGHT)
 
     p_rule = doc.add_paragraph()
     p_rule.paragraph_format.space_before = Pt(92)
@@ -684,14 +690,14 @@ def _add_cover_page(
     sub_title = (
         f"供应商准入评审备忘录与 {peer_count} 家候选横向比选专报"
         if peer_count >= 2
-        else "供应商准入评审备忘录、红线门禁与驻厂审核指引"
+        else "准入条件、履约能力及现场审核事项"
     )
     p_sub = doc.add_paragraph()
     p_sub.paragraph_format.space_before = Pt(0)
     p_sub.paragraph_format.space_after = Pt(14)
     _style_run(p_sub.add_run(sub_title), size=15.0, bold=True, color="D6E7FA")
 
-    pillars = ["一票否决红线核查", "透明加权评估框架", "驻厂审厂验收清单"]
+    pillars = ["准入条件核查", "加权评分标准", "现场审核清单"]
     if peer_count >= 2:
         pillars.insert(0, "多候选供应商横向比选")
     elif deep_on:
@@ -704,7 +710,7 @@ def _add_cover_page(
     p_role = doc.add_paragraph()
     p_role.paragraph_format.space_before = Pt(0)
     p_role.paragraph_format.space_after = Pt(0)
-    _style_run(p_role.add_run(f"评审定性：{_clean_text(verdict_level, '-')}"), size=9.8, color="94B6DA")
+    _style_run(p_role.add_run(f"评审结论：{_clean_text(verdict_level, '-')}"), size=9.8, color="94B6DA")
 
     gap_pt = 128 if len(subject_name) <= 15 else (98 if len(subject_name) <= 26 else 74)
     p_gap = doc.add_paragraph()
@@ -769,6 +775,28 @@ def _add_cover_page(
     )
 
 
+def _add_data_insights_block(doc: docx.Document, payload: Optional[Mapping[str, Any]]) -> bool:
+    """Render unified executive-grade 2-tier 「数据洞察」 cards."""
+    if not isinstance(payload, Mapping):
+        return False
+    try:
+        from data_insights_engine import build_data_insights, tokenize_insight_sentence
+        from report_layout_flow import render_docx_data_insights_section
+    except Exception:
+        return False
+    items = build_data_insights(payload)
+    if not items:
+        return False
+    created = render_docx_data_insights_section(
+        doc,
+        items,
+        tokenizer=tokenize_insight_sentence,
+        compact=True,
+        heading_space_before_pt=5.0,
+    )
+    return bool(created)
+
+
 def _add_executive_summary_page(
     doc: docx.Document,
     *,
@@ -777,12 +805,14 @@ def _add_executive_summary_page(
     exec_cards: Sequence[Mapping[str, str]],
     toc_titles: Sequence[str],
     verdict_level: str,
+    payload: Optional[Mapping[str, Any]] = None,
+    verdict_callout: Optional[Tuple[str, Sequence[str], str, str]] = None,
 ) -> None:
-    """Render Page 2 Executive Summary: 4-KPI Strip + 2x2 Verdict Cards + Chapter Directory."""
+    """Render Page 2 Executive Summary: 4-KPI Strip + Verdict Banner + One-Sentence Data Insights + Chapter Directory."""
     _add_section_heading(
         doc,
-        "执行摘要与报告导览",
-        "提炼红线门禁结果、核心履约研判与多候选比选概览，便于采购委员会快速推进初筛与驻厂排期。",
+        "报告总览与导览",
+        "汇总准入建议、评分依据及现场审核事项。",
     )
 
     ktbl = doc.add_table(rows=1, cols=4)
@@ -811,67 +841,33 @@ def _add_executive_summary_page(
 
     sp2 = doc.add_paragraph()
     sp2.paragraph_format.space_before = Pt(0)
-    sp2.paragraph_format.space_after = Pt(6)
+    sp2.paragraph_format.space_after = Pt(5)
 
-    p_hdr = doc.add_paragraph()
-    p_hdr.paragraph_format.space_before = Pt(2)
-    p_hdr.paragraph_format.space_after = Pt(5)
-    p_hdr.paragraph_format.keep_with_next = True
-    _style_run(p_hdr.add_run("核心评审研判摘要"), size=10.8, bold=True, color=_NAVY)
+    if verdict_callout:
+        vc_title, vc_lines, vc_bg, vc_bdr = verdict_callout
+        _add_callout(doc, vc_title, vc_lines, bg_hex=vc_bg, border_hex=vc_bdr)
 
-    cards_list = list(exec_cards or [])[:4]
-    if cards_list:
-        n_rows = (len(cards_list) + 1) // 2
-        ctbl = doc.add_table(rows=n_rows, cols=2)
-        ctbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-        ctbl.autofit = False
-        _set_box_borders(ctbl, border_color="CBD5E1", sz=6)
-        for idx, card in enumerate(cards_list):
-            r_i, c_i = divmod(idx, 2)
-            row = ctbl.rows[r_i]
-            row._tr.get_or_add_trPr().append(OxmlElement("w:cantSplit"))
-            cell = row.cells[c_i]
-            cell.width = Cm(8.7)
-            tone = str(card.get("tone") or "navy")
-            accent_hex, _ = _TONE_STYLE.get(tone, (_NAVY, _LIGHT_BG))
-            _set_cell_borders(
-                cell,
-                top=(accent_hex, 12),
-                left=("CBD5E1", 4),
-                right=("CBD5E1", 4),
-                bottom=("CBD5E1", 4),
-            )
-            _set_shading(cell, "FFFFFF")
-            _set_margins(cell, top=80, bottom=80, left=100, right=96)
-            ptag = cell.paragraphs[0]
-            ptag.paragraph_format.space_before = Pt(0)
-            ptag.paragraph_format.space_after = Pt(3)
-            _style_run(ptag.add_run(f"【{_clean_text(card.get('tag'), '核心研判')}】 "), size=8.4, bold=True, color=accent_hex)
-            _style_run(ptag.add_run(_clean_text(card.get("title"), "-")), size=9.0, bold=True, color=_INK)
-            body_txt = _clean_text(card.get("body"), "-")
-            if len(body_txt) > 210:
-                body_txt = body_txt[:209].rstrip("，、；") + "…"
-            pbody = cell.add_paragraph()
-            pbody.paragraph_format.space_before = Pt(0)
-            pbody.paragraph_format.space_after = Pt(0)
-            _add_highlighted_runs(pbody, body_txt, base_size=8.3, base_color=_SLATE)
-        if len(cards_list) % 2 == 1:
-            empty_c = ctbl.rows[n_rows - 1].cells[1]
-            empty_c.width = Cm(8.7)
-            _set_shading(empty_c, _PANEL_BG)
-            empty_c.paragraphs[0].paragraph_format.space_after = Pt(0)
+    _add_data_insights_block(doc, payload)
 
     sp3 = doc.add_paragraph()
     sp3.paragraph_format.space_before = Pt(0)
-    sp3.paragraph_format.space_after = Pt(8)
+    sp3.paragraph_format.space_after = Pt(6)
 
     p_toc = doc.add_paragraph()
     p_toc.paragraph_format.space_before = Pt(2)
     p_toc.paragraph_format.space_after = Pt(5)
     p_toc.paragraph_format.keep_with_next = True
-    _style_run(p_toc.add_run("报告章节目录"), size=10.8, bold=True, color=_NAVY)
+    _style_run(p_toc.add_run("报告章节目录"), size=10.5, bold=True, color=_NAVY)
 
-    labeled_toc = [f"{_CN_NUMS[i]}、{t}" for i, t in enumerate(toc_titles[:10])]
+    labeled_toc: List[str] = []
+    chap_i = 0
+    for t in toc_titles[:12]:
+        if str(t).startswith("附录"):
+            labeled_toc.append(str(t))
+        else:
+            lbl_num = _CN_NUMS[chap_i] if chap_i < len(_CN_NUMS) else str(chap_i + 1)
+            labeled_toc.append(f"{lbl_num}、{t}")
+            chap_i += 1
     half = (len(labeled_toc) + 1) // 2
     toc_tbl = doc.add_table(rows=half, cols=2)
     toc_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
@@ -900,7 +896,7 @@ def _add_executive_summary_page(
     _style_run(sp4.add_run("阅读提示："), size=8.3, bold=True, color=_NAVY)
     _style_run(
         sp4.add_run(
-            f"本评审备忘录针对「{subject_name}」（定性：{_clean_text(verdict_level, '-')}）编撰，完整保留高清图表、透明加权评估框架及驻厂审核清单，可直接用于采购委员会会审签批。"
+            f"本评审备忘录针对「{subject_name}」（定性：{_clean_text(verdict_level, '-')}）编撰，完整保留高清图表、加权评分标准及驻厂审核清单，可直接用于采购委员会会审签批。"
         ),
         size=8.3,
         color=_MUTED,
@@ -920,6 +916,8 @@ def build_supplier_docx(
     dry_run = bool(ds.get("dry_run"))
     model = core.get("supplier_scorecard") or build_supplier_scorecard_model(payload, dry_run=dry_run)
     forensics = core.get("supplier_forensics") or build_supplier_forensics(model, report=payload, dry_run=dry_run)
+    model = present_supplier_model(model)
+    forensics = present_supplier_forensics(forensics)
     ds_enabled = ds.get("enabled_modules") or {}
     deep_on = bool(
         forensics.get("deep_probe_enabled")
@@ -927,6 +925,7 @@ def build_supplier_docx(
         else ds_enabled.get("deep_probe_enabled", True)
     )
     peer_comp = list(model.get("peer_comparison") or core.get("peer_comparison") or [])
+    peer_scores_available = bool(peer_comp) and all(p.get("weighted_score") is not None for p in peer_comp)
 
     subject_name = _clean_text(model.get("subject_name") or (payload.get("subject") or {}).get("enterprise"), "目标供应商")
     gen_date = str(ds.get("generated_at") or "")[:10] or "-"
@@ -936,6 +935,9 @@ def build_supplier_docx(
     qual = forensics.get("qual_summary") or {}
     bid = forensics.get("bidding_summary") or {}
     qr = ds.get("quality_report") or {}
+    risk_dual = payload.get("risk_dual_track") or model.get("risk_dual_track") or core.get("risk_dual_track") or {}
+    cert_exp = present_supplier_certificates(payload.get("cert_expiry") or model.get("cert_expiry") or core.get("cert_expiry") or {})
+    buyer_checked = str(forensics.get("buyer_checked") or (payload.get("subject") or {}).get("buyer_company") or "").strip()
 
     # Extract all pre-rendered SVGs from board HTML & batch-rasterize with cover bg in ONE Playwright call
     html_src = cockpit_html if cockpit_html is not None else render_supplier_board_html(payload)
@@ -962,27 +964,42 @@ def build_supplier_docx(
 
     veto_hits = [v for v in (model.get("veto_checks") or []) if bool(v.get("triggered"))]
     veto_hit = bool(veto_hits)
+    active_red_n = int(risk_dual.get("active_redline_count") or len(veto_hits))
+    hist_cnt_n = int(risk_dual.get("historical_count") or 0)
     kpi_tiles = [
-        ("红线门禁状态", f"触发 {len(veto_hits)} 项" if veto_hit else "未触发自动红线", "一票否决核查门禁"),
-        ("高新认证 / 标讯", f"{qual.get('hitech_count', 0)} 项 / {bid.get('bid_count', 0)} 条" if deep_on else f"{len(model.get('criteria') or [])} 个维度", "公开资质与招投标履历"),
-        ("履约压测 / 冲突", f"{fk.get('stress_alerts', 0)} 项 / {fk.get('conflict_links', 0)} 项", f"已核查关联主体 {fk.get('probed_entities', 0)} 家"),
+        (
+            "准入风险核查",
+            f"须暂停准入 {len(veto_hits)} 项" if veto_hit else f"当前及近12个月 {active_red_n} 项",
+            f"12个月以前已结记录 {hist_cnt_n} 类",
+        ),
+        (
+            "证照有效期与续证",
+            str(cert_exp.get("warning_level") or "证照在期有效") if cert_exp else f"{qual.get('hitech_count', 0)} 项高新",
+            f"认证总览 {cert_exp.get('total_certificates', '-')} 项 ｜ 90日临期 {cert_exp.get('expiring_90d_count', 0)} 项" if cert_exp else f"标讯 {bid.get('bid_count', 0)} 条",
+        ),
+        (
+            "履约能力与利益冲突",
+            f"{fk.get('stress_alerts', 0)} 项 / {fk.get('conflict_links', 0)} 项",
+            f"核查 {fk.get('probed_entities', 0)} 家（含采购方）" if buyer_checked else f"已核查关联主体 {fk.get('probed_entities', 0)} 家",
+        ),
         (
             "横向比选候选" if len(peer_comp) >= 2 else "多维证据覆盖",
             f"{len(peer_comp)} 家对比" if len(peer_comp) >= 2 else f"{qr.get('coverage_pct', '-')}%",
-            f"首推 {peer_comp[0].get('name', '-')[:8]}" if len(peer_comp) >= 2 else f"有效章节 {qr.get('populated_sections', '-')}/{qr.get('total_sections', '-')}",
+            ("同口径评分已列示" if peer_scores_available else "产能资料待补") if len(peer_comp) >= 2 else f"有效章节 {qr.get('populated_sections', '-')}/{qr.get('total_sections', '-')}",
         ),
     ]
 
-    toc_titles = ["口径与边界及数据问题处理"]
+    toc_titles: List[str] = []
     if len(peer_comp) >= 2:
         toc_titles.append("多候选供应商横向比选总表")
     toc_titles.extend([
-        "合规红线与一票否决核查",
+        "准入风险及证照核查",
         "供应商档案与产线渠道公开线索",
-        "建议加权评估维度与审厂引导",
+        "评分标准与现场审核重点",
         "现场审厂与资料验收清单",
         "履约压力测试、资质履历与关联排查" if deep_on else "履约压力测试与资源核验",
-        "指标口径与专业术语注释",
+        "附录一：口径与边界",
+        "附录二：指标口径与专业术语注释",
     ])
 
     doc = docx.Document()
@@ -1033,8 +1050,10 @@ def build_supplier_docx(
 
     ftr_p = sec_body.footer.paragraphs[0]
     ftr_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    _style_run(ftr_p.add_run(f"供应商准入评估与履约压测专报 ｜ {subject_name} ｜ 生成日期：{gen_date}"), size=7.8, color=_MUTED)
+    _style_run(ftr_p.add_run(f"供应商准入及履约能力评估 ｜ {subject_name} ｜ 生成日期：{gen_date}"), size=7.8, color=_MUTED)
 
+    box_bg = _RED_BG if veto_hit else (_AMBER_BG if not model.get("subject_confirmed") else _LIGHT_BG)
+    box_bdr = "DC2626" if veto_hit else ("D97706" if not model.get("subject_confirmed") else _NAVY)
     _add_executive_summary_page(
         doc,
         subject_name=subject_name,
@@ -1042,6 +1061,16 @@ def build_supplier_docx(
         exec_cards=exec_cards,
         toc_titles=toc_titles,
         verdict_level=verdict_level,
+        payload=payload,
+        verdict_callout=(
+            f"评审结论：{verdict_level}  ｜  后续事项：{_clean_text(model.get('verdict_recommendation'), '-')}",
+            [
+                _clean_text(model.get("verdict_summary"), ""),
+                _clean_text(model.get("methodology_note"), ""),
+            ],
+            box_bg,
+            box_bdr,
+        ),
     )
 
     sec_idx = 0
@@ -1063,55 +1092,24 @@ def build_supplier_docx(
         fig_idx += 1
         _add_figure_block(doc, f"图 {fig_idx}：{t}", png_by_key[k], width_cm=16.2, caption_note=caption_note)
 
-    # Section 1: 口径与边界及数据问题处理
-    _sec("口径与边界及数据问题处理", "明确供应商公开数据采集范围、参考依据、红线门禁边界与清洗处理记录。")
-    box_bg = _RED_BG if veto_hit else (_AMBER_BG if not model.get("subject_confirmed") else _LIGHT_BG)
-    box_bdr = "DC2626" if veto_hit else ("D97706" if not model.get("subject_confirmed") else _NAVY)
-    _add_callout(
-        doc,
-        f"评审定性：{verdict_level}  ｜  建议动作：{_clean_text(model.get('verdict_recommendation'), '-')}",
-        [
-            _clean_text(model.get("verdict_summary"), ""),
-            _clean_text(model.get("methodology_note"), ""),
-        ],
-        bg_hex=box_bg,
-        border_hex=box_bdr,
-    )
-    _add_styled_table(
-        doc,
-        ["口径与边界维度", "说明"],
-        [
-            ["数据范围", caliber_obj.get("data_scope", "-")],
-            ["参考依据", caliber_obj.get("reference_basis", "-")],
-            ["需要注意的点", caliber_obj.get("attention_text", "-")],
-        ],
-        [3.4, 14.0],
-        highlight_cols={1},
-    )
-    _add_sub_heading(doc, "数据问题发现以及处理方式")
-    hyg_rows = [
-        [it.get("问题类型", "数据核查"), it.get("发现情况", "-"), it.get("处理方式", "-")]
-        for it in (hyg_obj.get("findings") or [])
-    ]
-    _add_styled_table(doc, ["核查项", "发现情况", "处理方式"], hyg_rows, [3.2, 7.1, 7.1], highlight_cols={1, 2})
-
     # Optional Dedicated Section: 多候选供应商横向比选总表
     if len(peer_comp) >= 2:
         _sec(
             "多候选供应商横向比选总表",
-            "在同一 6 维加权基准规则（司法合规30%·资本资信15%·高新资质20%·工厂产线15%·渠道标讯10%·稳健活力10%）与一票否决门禁下横向对比全部候选供应商。",
+            "对比候选供应商的司法记录、现行许可和产线资料。现场核验各候选的产能与证照范围后再定标。",
         )
-        _embed_chart(_find_chart(["横向对比", "多候选"]), "说明：展示全部候选供应商按同一公开基准规则折算的综合参考得分对比，触发一票否决主体自动降级排后。")
+        if peer_scores_available:
+            _embed_chart(_find_chart(["综合得分对比", "横向对比", "多候选"]), "各候选供应商按统一基准计算参考得分。须暂停准入的供应商列于表尾。")
         peer_rows = [
             [
                 f"{p.get('rank', '-')}\n({p.get('role', '-')})",
                 p.get("name", "-"),
                 p.get("weighted_score_display", "-"),
-                p.get("veto_status", "-"),
-                p.get("registered_capital", "-"),
-                p.get("hitech_cert_display", "-"),
-                p.get("litigation_display", "-"),
+                f"{p.get('veto_status', '-')}\n当前：{p.get('current_risk_display', '-')}\n历史：{p.get('historical_risk_display', '-')}",
+                f"{p.get('hitech_cert_display', '-')}\n[{p.get('cert_expiry_level', '-')}] {p.get('cert_expiry_display', '-')}",
+                f"{p.get('registered_capital', '-')}\n{p.get('rankings_display', '-')}",
                 p.get("factory_channel_display", "-"),
+                p.get("recommendation", "-"),
             ]
             for p in peer_comp
         ]
@@ -1119,33 +1117,91 @@ def build_supplier_docx(
         for idx_p, p in enumerate(peer_comp):
             if p.get("veto_triggered"):
                 row_bgs[idx_p] = _RED_BG
+            elif p.get("yellow_triggered"):
+                row_bgs[idx_p] = _AMBER_BG
             elif idx_p == 0:
                 row_bgs[idx_p] = _GREEN_BG
         _add_styled_table(
             doc,
-            ["排名/角色", "供应商名称", "加权基准分", "红线一票否决", "注册资本", "高新/资质数", "司法涉诉计数", "工厂/渠道信号"],
+            ["排名/角色", "供应商名称", "加权基准分", "准入风险核查（当前及近期／历史已结）", "资质数量及证照有效期", "资本与榜单", "工厂/渠道履历", "定标建议"],
             peer_rows,
-            [1.6, 2.5, 1.8, 2.3, 1.8, 2.1, 2.5, 2.8],
-            highlight_cols={2, 3},
+            [1.5, 2.3, 1.6, 3.1, 2.8, 2.0, 2.3, 1.8],
+            highlight_cols={2, 3, 4, 7},
             row_bg_overrides=row_bgs,
-            font_size=7.8,
+            font_size=7.6,
         )
 
-    # Section: 合规红线与一票否决核查
-    _sec("合规红线与一票否决核查", "汇总司法暴露、限制高消费、严重违法、欠税及破产重整公开核查结果。")
-    _embed_chart(_find_chart(["红线合规", "风险维度"]), "说明：展示红线合规与风险维度公开检索观察计数。")
+    # Section: 准入风险及证照核查
+    _sec(
+        "准入风险及证照核查",
+        "分别核查当前及近12个月的风险事项、更早的已结记录、高新技术企业认定以及排污许可有效期。",
+    )
+    _embed_chart(_find_chart(["司法及合规事项", "准入风险", "双轨合规", "红线合规", "风险维度"]), "按司法与合规事项列示公开记录数。准入判断以当前及近12个月的情况为准。")
+    if risk_dual:
+        _add_sub_heading(
+            doc,
+            f"记录分类（日期分界：{risk_dual.get('cutoff_date', '-')} ｜ {supplier_admission_label(risk_dual, '-')}）",
+        )
+        dual_rows = []
+        for it in (risk_dual.get("current_items") or []):
+            tier = it.get("redline_tier") or "observe"
+            t_lbl = "须暂停准入" if tier == "hard_veto" else ("附条件考察" if tier == "yellow_light" else "近期常规观察")
+            dual_rows.append(["当前存续 / 近12月", it.get("category", "-"), t_lbl, supplier_report_phrase(it.get("label", "-"))])
+        for it in (risk_dual.get("historical_items") or []):
+            dual_rows.append(["12月前历史已结", it.get("category", "-"), "已结记录供参考", supplier_report_phrase(it.get("label", "-"))])
+        if not dual_rows:
+            dual_rows.append(["已查询的当前及历史范围", "全维度核查", "未发现相关风险", "当前存续及历史公开风险维度均未检出异常或涉诉记录"])
+        _add_styled_table(
+            doc,
+            ["时效分层", "风险类别", "准入定级", "客观记录与研判说明"],
+            dual_rows,
+            [3.0, 3.4, 2.8, 8.2],
+            highlight_cols={2, 3},
+            font_size=8.0,
+        )
+
+    _add_sub_heading(doc, "准入条件逐项核查")
     _add_styled_table(
         doc,
-        ["门禁维度", "核查状态", "公开记录摘要"],
+        ["核查事项", "核查状态", "公开记录摘要（当前及近期／历史已结）"],
         [[v.get("item"), v.get("status"), v.get("value")] for v in (model.get("veto_checks") or [])],
-        [4.2, 3.6, 9.6],
+        [4.4, 3.6, 9.4],
         highlight_cols={1, 2},
     )
+
+    if cert_exp and (cert_exp.get("cert_records") or cert_exp.get("total_certificates") is not None):
+        _add_sub_heading(
+            doc,
+            f"重要证照有效期及续证（基准日：{cert_exp.get('ref_date', '-')} ｜ 状态：{cert_exp.get('warning_level', '-')}）",
+        )
+        cert_overview_rows = [
+            ["资质认证总数", f"{cert_exp.get('total_certificates', '-')} 项（本年新增 {cert_exp.get('certs_this_year', '-')} 项） ｜ 企业专业资质 {cert_exp.get('enterprise_qual_total', 0)} 项"],
+            ["核心体系与资质", "、".join((cert_exp.get("cert_types") or [])[:6]) or "-"],
+            ["即将到期或未见续证的证照", f"90日内临期 {cert_exp.get('expiring_90d_count', 0)} 项 ｜ 已过期未续 {cert_exp.get('expired_unrenewed_count', 0)} 项 ｜ {cert_exp.get('warning_headline', '-')}"],
+        ]
+        _add_styled_table(doc, ["证照监控维度", "核查结果"], cert_overview_rows, [4.2, 13.2], highlight_cols={1})
+        if cert_exp.get("cert_records"):
+            ce_rows = [
+                [r.get("cert_type", "-"), r.get("cert_id", "-"), r.get("expire_date", "-"), r.get("days_display", "-"), r.get("alert_level", "-")]
+                for r in cert_exp["cert_records"]
+            ]
+            _add_styled_table(
+                doc,
+                ["证照类型", "证书编号", "到期日期", "剩余/状态", "有效期及续证情况"],
+                ce_rows,
+                [2.8, 4.2, 2.6, 2.8, 5.0],
+                highlight_cols={3, 4},
+                font_size=8.0,
+            )
 
     # Section: 供应商档案与产线/渠道公开线索
     _sec("供应商档案与产线渠道公开线索", "平台产线、设备及账期标签仅为公开线索，不可替代驻厂验证与财报审计。")
     _embed_chart(_find_chart(["覆盖度"]), "说明：反映本次公开采集在供应商核心评估维度中的信息覆盖程度，缺项须在线下审厂阶段补齐。")
     prof_rows = [[k, v] for k, v in (model.get("profile") or {}).items()]
+    for metric in payload.get("metrics") or []:
+        if metric.get("label") == "权威上榜记录":
+            prof_rows.append([metric["label"], metric.get("value")])
+            break
     _add_styled_table(doc, ["主体/平台字段", "内容"], prof_rows, [4.6, 12.8], highlight_cols={1})
     fc_rows = [[k, v] for k, v in (model.get("factory_clues") or {}).items()]
     if fc_rows:
@@ -1153,8 +1209,8 @@ def build_supplier_docx(
         _add_styled_table(doc, ["工厂平台字段", "公开线索"], fc_rows, [4.6, 12.8], highlight_cols={1})
 
     # Section: 建议加权评估维度
-    _sec("建议加权评估维度与审厂引导", "人工打分请在配套 Excel 打分卡 Sheet2 E 列填写，Word 供采购委员会审议框架使用。")
-    _embed_chart(_find_chart(["权重结构", "权重"]), "说明：展示采购准入评估默认权重配置结构，采购委员会可按品类属性在配套 Excel 中动态调整。")
+    _sec("评分标准与现场审核重点", "采购委员会结合现场审核、样品检测及报价结果逐项评分，并审议各项权重。")
+    _embed_chart(_find_chart(["权重结构", "权重"]), "说明：展示采购准入评估参考权重配置结构，采购委员会可按品类属性与采购策略调整各项权重。")
     for key, title, _, _ in extracted_charts:
         if key not in placed_chart_keys:
             placed_chart_keys.add(key)
@@ -1205,13 +1261,23 @@ def build_supplier_docx(
                 [4.2, 2.8, 3.0, 1.8, 5.6],
                 highlight_cols={3, 4},
             )
+        elif buyer_checked:
+            _add_sub_heading(doc, f"采购方利益冲突核查结果（比对对象：{buyer_checked}）")
+            _add_callout(
+                doc,
+                "利益冲突初审通过（未检出隐性关联冲突）",
+                [f"已比对采购方「{buyer_checked}」与标的 1–4 级股权、实控人、董监高及工商地址电话（剔除港股通/公募基金托管账户），暂未发现利益冲突线索。"],
+                bg_hex=_GREEN_BG,
+                border_hex=_UP,
+            )
         _add_sub_heading(doc, "资质证书、历史中标履历与下游客户背书")
         _add_styled_table(
             doc,
             ["资质与标讯专项维度", "核验摘要"],
             [
-                ["高新证书 / 资质总量", f"高新 {qual.get('hitech_count', 0)} 条（{qual.get('hitech_latest', '-')}）｜资质总览 {qual.get('cert_total', '-')}"],
-                ["公开中标/投标履历", f"标讯 {bid.get('bid_count', 0)} 条｜高频合作甲方：{bid.get('top_buyers', '-')}"],
+                ["高新证书 / 资质总量", f"认证总览 {qual.get('cert_total', '-')} 项 ｜ 高新 {qual.get('hitech_count', 0)} 条（有效 {qual.get('hitech_active_count', 0)} 项；{qual.get('hitech_latest', '-')}） ｜ 企业资质 {qual.get('enterprise_qual_total', 0)} 项"],
+                ["续证情况与排污许可", f"证照核验：{qual.get('cert_expiry_level', '-')}（{qual.get('cert_expiry_headline', '-')}） ｜ 排污许可：{qual.get('pollution_status', '-')}"],
+                ["公开中标/投标履历", f"标讯 {bid.get('bid_count', 0)} 条 ｜ 高频合作甲方：{bid.get('top_buyers', '-')}"],
                 ["渠道披露核心客户", str(qual.get("top_customers") or "-")],
             ],
             [4.8, 12.6],
@@ -1231,8 +1297,21 @@ def build_supplier_docx(
                 highlight_cols={3, 4},
             )
 
-    # Last Section: 指标口径与专业术语注释
-    _sec("指标口径与专业术语注释", "对本备忘录涉及的评估框架、一票否决红线与横向比选规则做统一解释。")
+    # Bottom Appendices: ONLY 口径与边界 + 指标口径与专业术语注释
+    _add_section_heading(doc, "附录一：口径与边界", "列出公开资料的查询范围、参考依据和准入判断适用范围。")
+    _add_styled_table(
+        doc,
+        ["口径与边界维度", "说明"],
+        [
+            ["数据范围", caliber_obj.get("data_scope", "-")],
+            ["参考依据", caliber_obj.get("reference_basis", "-")],
+            ["需要注意的点", caliber_obj.get("attention_text", "-")],
+        ],
+        [3.4, 14.0],
+        highlight_cols={1},
+    )
+
+    _add_section_heading(doc, "附录二：指标口径与专业术语注释", "说明准入条件、评分项目和供应商比较规则。")
     _add_styled_table(
         doc,
         ["专业术语", "口径定义与业务解读"],

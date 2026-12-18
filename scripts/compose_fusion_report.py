@@ -35,10 +35,6 @@ from typing import Any, Dict, List
 def render_html(payload): return ''
 def render_markdown(payload): return ''
 def html_to_pdf(h, p): return None
-# V2 compatibility guard: legacy V1 report.html/report.md renderer removed.
-def render_html(payload): return ''
-def render_markdown(payload): return ''
-def html_to_pdf(h, p): return None
 
 
 
@@ -59,7 +55,7 @@ def _safe_filename(name: str) -> str:
 
 
 def generate_deliverables(payload: Dict[str, Any], out_dir: pathlib.Path) -> List[Dict[str, str]]:
-    """Produce 4-Sheet Weighted Scorecard Excel, Admission Memo Word (.docx) & Interactive Board HTML."""
+    """Produce Word Admission Memo (.docx) with in-memory SVG chart rasterization (V3: Word + data.json only)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     subject = payload.get("subject") or {}
     core = payload.setdefault("core_analysis", {})
@@ -68,17 +64,12 @@ def generate_deliverables(payload: Dict[str, Any], out_dir: pathlib.Path) -> Lis
             payload, dry_run=bool((payload.get("data_source") or {}).get("dry_run"))
         )
     safe_name = _safe_filename(str(subject.get("enterprise") or subject.get("match_raw") or "目标供应商"))
-    xlsx_path = out_dir / f"供应商准入透明加权打分卡_{safe_name}.xlsx"
     docx_path = out_dir / f"供应商准入评审备忘录_{safe_name}.docx"
-    board_path = out_dir / f"供应商准入交互打分看板_{safe_name}.html"
+    # Render board HTML strictly in memory to extract pre-rendered ECharts SVGs for 2x Retina Word charts
     board_html = render_supplier_board_html(payload)
-    board_path.write_text(board_html, encoding="utf-8")
     build_supplier_docx(payload, docx_path, cockpit_html=board_html)
-    build_supplier_workbook(payload, xlsx_path)
     deliverables = [
-        {"kind": "xlsx", "title": "供应商准入透明加权打分卡（4-Sheet Excel）", "path": str(xlsx_path)},
         {"kind": "docx", "title": "供应商准入评审备忘录（Word）", "path": str(docx_path)},
-        {"kind": "board_html", "title": "供应商准入交互打分看板（HTML）", "path": str(board_path)},
     ]
     payload["deliverables"] = deliverables
     return deliverables
@@ -124,10 +115,10 @@ def main() -> None:
     parser.add_argument("--enterprise", required=True, help="企业全称或关键词（关键词自动模糊补全）")
     parser.add_argument("--keyword-type", default="name", help="主体类型：name/nameId/regNumber/socialCreditCode")
     parser.add_argument("--max-pages", type=int, default=None,
-                        help="每个分页明细接口最多请求的页数（正整数，默认 1 页）；每页均计费，先规划结论与数据维度再定预算")
+                        help="每项明细的严格页数上限（正整数）。省略时以 5 页为基础预算，按可取全范围补采")
     parser.add_argument("--dry-run", action="store_true", help="不调真实 MCP，读缓存报告做交叉分析")
     parser.add_argument("--buyer-company", default="", help="可选：招标/采购甲方企业全称，用于排查供应商与采购方隐性股权或高管利益冲突")
-    parser.add_argument("--peer-suppliers", default="", help="可选：同标或候选同行供应商名称（逗号分隔），用于交叉股权/同址同电疑似陪标排查")
+    parser.add_argument("--peer-suppliers", "--peers", "--compare", dest="peer_suppliers", default="", help="可选：同标或候选同行供应商名称（逗号分隔），用于多候选横向比选定标与疑似陪标排查")
     parser.add_argument("--probe-top", type=int, default=10, help="L4跨MCP深挖前N家子公司传导及资质/标讯/冲突核查（默认10）")
     parser.add_argument("--no-deep-probe", action="store_true", help="禁用L4采购方/同行关联穿透及资质/标讯补充探测（仅做L3履约压力核验）")
     parser.add_argument("--no-direct-mcp", action="store_true", help="禁用多 MCP 直连，改用旧融合引擎聚合原子报告")
@@ -141,7 +132,7 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.max_pages is not None and (args.max_pages < 1):
-        parser.error("--max-pages 必须为正整数（默认 1）")
+        parser.error("--max-pages 必须为正整数")
 
     peers = [x.strip() for x in re.split(r"[,，;；]+", str(args.peer_suppliers or "")) if x.strip()]
     # Default: direct multi-MCP mode (unless legacy flags explicitly request old engine)

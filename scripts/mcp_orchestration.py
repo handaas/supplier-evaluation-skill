@@ -26,7 +26,7 @@ import json
 import pathlib
 from typing import Any, Dict, List, Mapping, Optional
 
-from common import collect_detail_pages
+from common import adaptive_tail_pages, billing_unconfirmed, collect_detail_pages
 from multi_mcp_client import MultiMcpClient, MultiMcpError
 
 # Live detail interfaces traversed against their upstream total. Only tools
@@ -36,9 +36,22 @@ from multi_mcp_client import MultiMcpClient, MultiMcpError
 #   key (from build_mcp_calls) -> safe interface label
 PAGED_DETAIL_TOOLS: Dict[str, str] = {
     "risk_hearings": "开庭公告明细",
+    "risk_announcements": "法院公告明细",
     "risk_restrictions": "限制高消费明细",
     "op_rankings": "企业上榜榜单明细",
     "channel_search": "渠道明细",
+    "qual_hitech": "高新技术企业认证明细",
+    "qual_pollution": "排污许可证明细",
+    "qual_enterprise": "企业专业资质明细",
+}
+
+# Upstream pageSize hard caps enforced per tool before any paginated call.
+PAGE_SIZE_CAPS: Dict[str, int] = {
+    "operation_insight_enterprise_rankings": 10,
+    "qualification_bigdata_enterprise_qualifications": 10,
+    "factory_insight_enterprise_qualifications": 10,
+    "qualification_bigdata_hitech_enterprise_cert": 10,
+    "qualification_bigdata_pollution_permit": 10,
 }
 
 # Detail-list interfaces that return resultList+total but whose tool input
@@ -50,11 +63,8 @@ SCHEMA_LIMITED_DETAIL: Dict[str, str] = {
     "ent_person": "主要人员明细",
 }
 
-# Default paid-detail budget: one page per detail interface. The page is used
-# both as the data page and as upstream-total discovery (never refetched), and
-# its total/remaining counts are disclosed via attach_pagination. Full
-# traversal requires an explicit positive max_pages budget from the caller.
-DEFAULT_DETAIL_MAX_PAGES = 1
+# The first detail page also discovers the upstream total.
+DEFAULT_DETAIL_MAX_PAGES = 5
 
 
 def _canonical_request_key(domain: str, tool: str, arguments: Mapping[str, Any]) -> str:
@@ -120,6 +130,9 @@ def _first_list(value: Any) -> List[Any]:
             "tpQualificationList",
             "punishmentList",
             "anomalyList",
+            "mortgageInfoList",
+            "brDetailList",
+            "pledgePatentList",
             "tmTypeList",
             "tmStatusList",
             "winbidStatList",
@@ -137,7 +150,10 @@ def _tool_errors(raw: Mapping[str, Any]) -> Dict[str, str]:
     for key, value in raw.items():
         if str(key).startswith("_"):
             continue
-        if _is_api_error(value):
+        pending = billing_unconfirmed(value)
+        if pending:
+            errors[str(key)] = pending["_error"]
+        elif _is_api_error(value):
             errors[str(key)] = "工具调用失败"
     return errors
 
@@ -146,11 +162,13 @@ def _safe_total(value: Any) -> Optional[int]:
     if isinstance(value, dict):
         if _is_api_error(value):
             return None
-        t = value.get("total")
-        try:
-            return int(t) if t is not None else None
-        except (TypeError, ValueError):
-            return None
+        for key in ("total", "mortgageCount", "brCount", "punishmentCount", "anomalyCount", "pledgePatentCount"):
+            t = value.get(key)
+            if t is not None:
+                try:
+                    return int(t)
+                except (TypeError, ValueError):
+                    continue
     return None
 
 
@@ -259,6 +277,12 @@ def build_mcp_calls(
             "risk_insight_court_hearings",
             {**mk_kw, "pageSize": 50},
         ),
+        (
+            "risk_announcements",
+            "risk",
+            "risk_insight_court_announcements",
+            {**mk_kw, "pageSize": 50},
+        ),
         ("risk_penalties", "risk", "risk_insight_penalties", mk_kw),
         ("risk_anomalies", "risk", "risk_insight_business_anomalies", mk_kw),
         (
@@ -278,13 +302,42 @@ def build_mcp_calls(
             "operation_insight_enterprise_rankings",
             {**mk_kw, "pageSize": 10},
         ),
+        # --- qualification (资质与证照效期，pageSize <= 10) ---
+        (
+            "qual_profile",
+            "qualification",
+            "qualification_bigdata_qualification_certificate_profile",
+            mk_kw,
+        ),
+        (
+            "qual_hitech",
+            "qualification",
+            "qualification_bigdata_hitech_enterprise_cert",
+            {**mk_kw, "pageSize": 10},
+        ),
+        (
+            "qual_pollution",
+            "qualification",
+            "qualification_bigdata_pollution_permit",
+            {**mk_kw, "pageSize": 10},
+        ),
+        (
+            "qual_enterprise",
+            "qualification",
+            "qualification_bigdata_enterprise_qualifications",
+            {**mk_kw, "pageSize": 10},
+        ),
         # --- channel (渠道) ---
         ("channel_analysis", "channel", "channel_insight_channel_analysis", mk_kw),
         (
             "channel_search",
             "channel",
             "channel_insight_channel_search",
-            {**mk_kw, "pageSize": 50},
+            {
+                "matchKeyword": enterprise if keyword_type == "name" else "",
+                "keywordType": "综合搜索",
+                "pageSize": 50,
+            },
         ),
         # --- factory (工厂) ---
         ("factory_profile", "factory", "factory_insight_factory_profile", mk_kw),
@@ -339,6 +392,9 @@ async def resolve_enterprise(client: MultiMcpClient, keyword: str, *, call: Any 
         "enterprise_get_keyword_search",
         {"matchKeyword": keyword, "pageSize": 5},
     )
+    pending = billing_unconfirmed(fuzzy)
+    if pending:
+        raise ValueError(pending["_error"])
     candidates = [
         str(rec.get("name") or "").strip()
         for rec in _first_list(fuzzy)
@@ -379,14 +435,13 @@ async def _collect_live(
     """Connect to 6 MCP servers, resolve name, fan out all tool calls with
     bounded total-driven pagination for detail-list interfaces.
 
-    *detail_max_pages* is a paid-call budget per detail interface; the first
-    page doubles as total discovery and is never refetched. Default is the
-    module-level DEFAULT_DETAIL_MAX_PAGES (one page); full traversal requires
-    an explicit positive budget from the caller.
+    An explicit detail_max_pages is a hard per-interface cap. Without it,
+    the default budget can grow within the configured limit for a stable tail.
     """
     budget = detail_max_pages if detail_max_pages is not None else DEFAULT_DETAIL_MAX_PAGES
     if isinstance(budget, bool) or not isinstance(budget, int) or budget < 1:
-        raise ValueError("detail_max_pages 必须为正整数或 None（默认单页预算）")
+        raise ValueError("detail_max_pages 必须为正整数或 None")
+    tail_pages = adaptive_tail_pages() if detail_max_pages is None else 0
     loop = asyncio.get_running_loop()
     async with MultiMcpClient() as client:
 
@@ -423,7 +478,7 @@ async def _collect_live(
         plain = [c for c in calls if c[0] not in PAGED_DETAIL_TOOLS]
 
         needed: List[str] = []
-        for _k, domain, _t, _a in plain:
+        for _k, domain, _t, _a in calls:
             if domain not in needed:
                 needed.append(domain)
         await client.warmup(needed)
@@ -443,18 +498,33 @@ async def _collect_live(
         pagination_payloads: Dict[str, Any] = {}
         for key, domain, tool, args in paged:
             label = PAGED_DETAIL_TOOLS[key]
+            safe_args = dict(args)
+            if key == "channel_search":
+                base_payload = raw.get("ent_base")
+                base = base_payload.get("base_info") if isinstance(base_payload, dict) else None
+                company_name = base.get("name") if isinstance(base, dict) else None
+                if isinstance(company_name, str) and company_name.strip() not in ("", "-"):
+                    safe_args["matchKeyword"] = company_name.strip()
+                if not safe_args["matchKeyword"]:
+                    continue
+            cap = PAGE_SIZE_CAPS.get(tool)
+            if cap is not None and isinstance(safe_args.get("pageSize"), int):
+                safe_args["pageSize"] = min(safe_args["pageSize"], cap)
 
-            def _sync_call(_tool: str, _arguments: Dict[str, Any]) -> Any:
+            def _sync_call(_tool: str, _arguments: Dict[str, Any], _dom: str = domain) -> Any:
                 future = asyncio.run_coroutine_threadsafe(
-                    _call_once(domain, _tool, _arguments), loop
+                    _call_once(_dom, _tool, _arguments), loop
                 )
                 return future.result()
 
             collected = await asyncio.to_thread(
                 collect_detail_pages,
-                _sync_call, tool, args,
-                get_rows=_first_list, get_total=_safe_total, is_error=_is_api_error,
+                _sync_call, tool, safe_args,
+                get_rows=_first_list,
+                get_total=lambda payload: payload.get("total") if isinstance(payload, dict) else None,
+                is_error=_is_api_error,
                 max_pages=budget,
+                tail_pages=tail_pages,
             )
             raw[key] = collected
             pagination_payloads[label] = collected
@@ -498,9 +568,10 @@ async def _collect_live(
                 "risk_insight_tax_arrears",
                 {**ext_mk, "pageSize": 50},
                 get_rows=_first_list,
-                get_total=_safe_total,
+                get_total=lambda payload: payload.get("total") if isinstance(payload, dict) else None,
                 is_error=_is_api_error,
                 max_pages=budget,
+                tail_pages=tail_pages,
             )
             raw["ext_risk_tax_arrears"] = tax_collected
             pagination_payloads["欠税公告明细"] = tax_collected
@@ -556,6 +627,10 @@ def normalize_mcp(raw: Mapping[str, Any]) -> Dict[str, Any]:
     """Normalize live MCP results into the unified cross-analysis structure."""
     resolved = raw.get("_resolved") or {}
     errors = _tool_errors(raw)
+    pending_sources = sorted(
+        str(key) for key, value in raw.items()
+        if not str(key).startswith("_") and billing_unconfirmed(value)
+    )
 
     # --- enterprise ---
     base_raw = raw.get("ent_base") or {}
@@ -592,7 +667,21 @@ def normalize_mcp(raw: Mapping[str, Any]) -> Dict[str, Any]:
     rl = rl if isinstance(rl, dict) else {}
     # litigation: live MCP returns caKaitingList/caLiAnList etc. + summary fields
     hearings_list = _first_list(raw.get("risk_hearings"))
-    hearings_total = _safe_total(raw.get("risk_hearings")) or len(hearings_list)
+    hearings_total = _safe_total(raw.get("risk_hearings"))
+    if hearings_total is None:
+        hearings_total = _int(rl.get("caKaitingTotal")) or len(hearings_list)
+    announcements_raw = raw.get("risk_announcements") or {}
+    if isinstance(announcements_raw, dict) and announcements_raw.get("text") == "查询数据为空":
+        announcements_list = []
+        announcements_total = 0
+    else:
+        announcements_list = [
+            r for r in _first_list(announcements_raw)
+            if isinstance(r, dict) and r.get("text") != "查询数据为空"
+        ]
+        announcements_total = _safe_total(announcements_raw)
+        if announcements_total is None:
+            announcements_total = _int(rl.get("caTotal")) or len(announcements_list)
     # penalties: MCP wraps records in {punishmentCount, punishmentList:[...]}
     penalties_raw = raw.get("risk_penalties") or {}
     if isinstance(penalties_raw, dict) and isinstance(
@@ -660,6 +749,12 @@ def normalize_mcp(raw: Mapping[str, Any]) -> Dict[str, Any]:
         mortgages_total = _safe_total(mortgages_raw) or len(mortgages_list)
     # litigation summary: prefer MCP total over list length
     hearings_n = hearings_total
+    ed_total = _int(rl.get("edTotal") or rl.get("dishonestCount")) or 0
+    enf_total = _int(rl.get("enforcementTotal") or rl.get("zhixingCount")) or 0
+    jd_total = _int(rl.get("jdTotal")) or 0
+    ca_total = _int(rl.get("caTotal")) or announcements_total
+    lim_total = max(restrictions_total, _int(rl.get("limitedTotal") or rl.get("limitHighCount")) or 0)
+    restrictions_total = lim_total
     litigation = {
         "case_count": hearings_n or None,
         "as_defendant": _int(rl.get("asDefendantCount")),
@@ -668,8 +763,11 @@ def normalize_mcp(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "total_amount": _float(rl.get("totalAmount")),
         "hearings_count": hearings_n or None,
         "开庭公告数": hearings_n,
-        "被执行人记录数": restrictions_total,
-        "失信被执行人数": 0,
+        "裁判文书数": jd_total,
+        "法院公告数": ca_total,
+        "被执行人记录数": enf_total,
+        "限制高消费数": lim_total,
+        "失信被执行人数": ed_total,
     }
     def _clean_list(node: Any) -> tuple[List[Any], int]:
         if isinstance(node, dict) and node.get("text") == "查询数据为空":
@@ -686,6 +784,21 @@ def normalize_mcp(raw: Mapping[str, Any]) -> Dict[str, Any]:
     tax_list, tax_total = _clean_list(raw.get("ext_risk_tax_arrears"))
     bankruptcy_list, bankruptcy_total = _clean_list(raw.get("ext_risk_bankruptcy"))
 
+    import risk_time_split as _rts
+    risk_dual_track = _rts.analyze_risk_bundle_dual(
+        litigation_profile=rl,
+        penalties=raw.get("risk_penalties"),
+        anomalies=raw.get("risk_anomalies"),
+        serious_violations=raw.get("ext_risk_serious"),
+        consumption_restrictions=raw.get("risk_restrictions"),
+        tax_arrears=raw.get("ext_risk_tax_arrears"),
+        court_hearings=raw.get("risk_hearings"),
+        court_announcements=raw.get("risk_announcements"),
+        bankruptcy=raw.get("ext_risk_bankruptcy"),
+        chattel_mortgage=raw.get("risk_mortgage"),
+        ip_pledge=raw.get("ext_risk_ip_pledge"),
+    )
+
     risk = {
         "_evidence_known": any(
             (
@@ -701,6 +814,7 @@ def normalize_mcp(raw: Mapping[str, Any]) -> Dict[str, Any]:
                         )
                     )
                 ),
+                bool(rl and not _is_api_error(rl)),
                 _safe_total(raw.get("risk_hearings")) is not None,
                 bool(hearings_list),
                 _int(penalties_raw.get("punishmentCount")) is not None
@@ -727,8 +841,14 @@ def normalize_mcp(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "oper_level": None,
         "litigation_level": None,
         "litigation": litigation,
+        "litigation_profile_raw": rl,
         "court_hearings": hearings_list,
         "court_hearings_total": hearings_total,
+        "court_announcements": announcements_list,
+        "court_announcements_total": announcements_total,
+        "judgments_total": jd_total,
+        "enforcement_total": enf_total,
+        "dishonest_total": ed_total,
         "penalties": penalties_list,
         "penalties_total": penalties_total,
         "anomalies": anomalies_list,
@@ -746,12 +866,14 @@ def normalize_mcp(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "bankruptcy": bankruptcy_list,
         "bankruptcy_total": bankruptcy_total,
         "investments_total": investments_total,
+        "dual_track": risk_dual_track,
     }
 
     # --- operation ---
     os_ = raw.get("op_scale") or {}
     of = raw.get("op_financing") or {}
     ot = raw.get("op_trends") or {}
+    rankings_rows, rankings_total = _clean_list(raw.get("op_rankings"))
     operation = {
         "scale": {
             "staff": os_.get("enterpriseScale") if isinstance(os_, dict) else None,
@@ -764,22 +886,40 @@ def normalize_mcp(raw: Mapping[str, Any]) -> Dict[str, Any]:
         if isinstance(of, dict)
         else [],
         "trends": ot if isinstance(ot, dict) else {},
-        "rankings": _first_list(raw.get("op_rankings")),
+        "rankings": rankings_rows,
+        "rankings_total": rankings_total,
+    }
+
+    # --- qualification (资质与证照效期) ---
+    qp_raw = raw.get("qual_profile") or {}
+    qp = qp_raw if isinstance(qp_raw, dict) and qp_raw.get("text") != "查询数据为空" and not _is_api_error(qp_raw) else {}
+    q_ht_rows, q_ht_total = _clean_list(raw.get("qual_hitech"))
+    q_pol_rows, q_pol_total = _clean_list(raw.get("qual_pollution"))
+    q_eq_rows, q_eq_total = _clean_list(raw.get("qual_enterprise"))
+    qualification = {
+        "profile": qp,
+        "certificate_count": _int(qp.get("certificateCount") or qp.get("total") or qp.get("certCount") or qp.get("qualCount")),
+        "cert_number_this_year": _int(qp.get("certNumberThisYear")),
+        "cert_type_list": list(qp.get("certTypeList") or []) if isinstance(qp.get("certTypeList"), list) else [],
+        "cert_first_publish_time": qp.get("certFirstPublishTime"),
+        "cert_last_publish_time": qp.get("certLastPublishTime"),
+        "hitech_list": q_ht_rows,
+        "hitech_total": q_ht_total,
+        "pollution_list": q_pol_rows,
+        "pollution_total": q_pol_total,
+        "enterprise_quals": q_eq_rows,
+        "enterprise_quals_total": q_eq_total,
     }
 
     # --- channel (渠道分析) ---
     chan_raw = raw.get("channel_analysis") or {}
-    chan_search = _first_list(raw.get("channel_search"))
-    if isinstance(chan_raw, dict) and chan_raw.get("text") == "查询数据为空":
-        channel_analysis = {}
-        channel_search = []
-    else:
-        channel_analysis = chan_raw if isinstance(chan_raw, dict) else {}
-        channel_search = [
-            c
-            for c in chan_search
-            if isinstance(c, dict) and c.get("text") != "查询数据为空"
-        ]
+    channel_analysis = (
+        chan_raw if isinstance(chan_raw, dict) and chan_raw.get("text") != "查询数据为空" else {}
+    )
+    channel_search = [
+        c for c in _first_list(raw.get("channel_search"))
+        if isinstance(c, dict) and c.get("text") != "查询数据为空"
+    ]
     channel = {
         "channelCount": _int(channel_analysis.get("channelCount")),
         "supplierCount": _int(channel_analysis.get("supplierCount")),
@@ -830,6 +970,12 @@ def normalize_mcp(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "managementSystemCertification": factory_capabilities.get(
             "managementSystemCertification"
         ),
+        "enterpriseCertification": _first_list(
+            factory_capabilities.get("enterpriseCertification")
+        ),
+        "companyTechnicList": _first_list(
+            factory_capabilities.get("companyTechnicList")
+        ),
         "monthlyProductionAmountValue_caps": factory_capabilities.get(
             "monthlyProductionAmountValue"
         ),
@@ -870,12 +1016,14 @@ def normalize_mcp(raw: Mapping[str, Any]) -> Dict[str, Any]:
         persons=persons,
         risk=risk,
         operation=operation,
+        qualification=qualification,
         channel=channel,
         factory=factory,
         recruitment=recruitment,
         pagination_payloads=raw.get("_pagination_payloads") or {},
         schema_limited=raw.get("_schema_limited") or {},
         detail_max_pages=raw.get("_detail_max_pages"),
+        billing_unconfirmed_sources=pending_sources,
         call_usage=raw.get("_call_usage") or {},
     )
 
@@ -1017,6 +1165,7 @@ def normalize_reports(
         persons=persons,
         risk=risk,
         operation=operation,
+        qualification={},
         channel=channel,
         factory=factory,
         recruitment=recruitment,
@@ -1070,6 +1219,7 @@ def _wrap(
     schema_limited = domain.pop("schema_limited", {})
     detail_max_pages = domain.pop("detail_max_pages", None)
     call_usage = domain.pop("call_usage", {})
+    pending_sources = domain.pop("billing_unconfirmed_sources", [])
     return {
         "_meta": {
             "enterprise": enterprise,
@@ -1080,6 +1230,7 @@ def _wrap(
             "schema_limited": dict(schema_limited),
             "detail_max_pages": detail_max_pages,
             "call_usage": dict(call_usage),
+            **({"billing_unconfirmed_sources": list(pending_sources)} if pending_sources else {}),
         },
         "enterprise": {
             "base": domain.get("base", {}),
@@ -1089,6 +1240,7 @@ def _wrap(
         },
         "risk": domain.get("risk", {}),
         "operation": domain.get("operation", {}),
+        "qualification": domain.get("qualification", {}),
         "channel": domain.get("channel", {}),
         "factory": domain.get("factory", {}),
         "recruitment": domain.get("recruitment", {}),
@@ -1104,9 +1256,8 @@ def collect_direct(
 ) -> Dict[str, Any]:
     """Collect multi-source data: live MCP (default) or cached reports (dry-run).
 
-    *detail_max_pages* bounds the paid detail pages per paginated interface in
-    live mode (default: one page, DEFAULT_DETAIL_MAX_PAGES); non-positive
-    values are rejected before any real call.
+    An explicit detail_max_pages caps each paginated interface in live mode.
+    An omitted cap allows extra pages when the source can be covered within the configured budget.
     """
     if dry_run:
         return _collect_cache(skills_root, enterprise)

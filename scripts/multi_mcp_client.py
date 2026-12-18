@@ -9,7 +9,7 @@ This client opens ONE persistent session per server and reuses it across all
 tool calls, avoiding the cost of booting each server repeatedly. It mirrors the
 atomic skills' transport conventions (streamable-http remote preferred, stdio
 local fallback) and never prints secrets — credentials live in each server's
-own .env (injected by assets/mcp_server_wrapper.py).
+own .env (injected by scripts/mcp_server_wrapper.py).
 
 Usage (from compose layer)::
 
@@ -27,6 +27,9 @@ import time
 import pathlib
 import sys
 from typing import Any, Dict, Optional, Sequence
+from common import billing_unconfirmed
+
+from mcp_server_wrapper import local_stdio_env
 
 # --------------------------------------------------------------------------- #
 # Server registry: scenario domain key -> upstream MCP server directory
@@ -64,6 +67,48 @@ class MultiMcpError(RuntimeError):
 # --------------------------------------------------------------------------- #
 # Transport resolution
 # --------------------------------------------------------------------------- #
+
+def _make_sse_safe_http_client(httpx_mod: Any, **kwargs: Any) -> Any:
+    """Create an httpx.AsyncClient whose SSE aiter_lines splits ONLY on CR/LF (immune to U+2028/U+2029)."""
+    class _SseSafeAsyncClient(httpx_mod.AsyncClient):
+        async def send(self, request: Any, *args: Any, **send_kwargs: Any) -> Any:
+            resp = await super().send(request, *args, **send_kwargs)
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if "text/event-stream" in ctype:
+                orig_aiter_text = resp.aiter_text
+
+                async def _safe_aiter_lines():
+                    buf = ""
+                    async for chunk in orig_aiter_text():
+                        buf += chunk
+                        start = 0
+                        i = 0
+                        n = len(buf)
+                        while i < n:
+                            ch = buf[i]
+                            if ch == "\n":
+                                yield buf[start:i]
+                                i += 1
+                                start = i
+                            elif ch == "\r":
+                                if i + 1 < n:
+                                    yield buf[start:i]
+                                    i += 2 if buf[i + 1] == "\n" else 1
+                                    start = i
+                                else:
+                                    break
+                            else:
+                                i += 1
+                        buf = buf[start:]
+                    if buf:
+                        yield buf.rstrip("\r")
+
+                resp.aiter_lines = _safe_aiter_lines  # type: ignore[assignment]
+            return resp
+
+    return _SseSafeAsyncClient(**kwargs)
+
+
 def _env(*names: str) -> Optional[str]:
     for name in names:
         val = os.environ.get(name)
@@ -120,6 +165,9 @@ def _plain(value: Any) -> Any:
 
 def _extract_tool_result(value: Any) -> Any:
     plain = _plain(value)
+    pending = billing_unconfirmed(plain)
+    if pending:
+        return pending
     if isinstance(plain, dict):
         # MCP CallToolResult.isError is authoritative. Preserve it before
         # decoding content so tool-level failures cannot masquerade as data.
@@ -444,7 +492,7 @@ class MultiMcpClient:
         if token and "token=" not in url:
             headers["Authorization"] = f"Bearer {token}"
         http_client = await self._stack.enter_async_context(
-            httpx.AsyncClient(headers=headers, timeout=httpx.Timeout(120, read=300), follow_redirects=True)
+            _make_sse_safe_http_client(httpx, headers=headers, timeout=httpx.Timeout(120, read=300), follow_redirects=True)
         )
         streams = await self._stack.enter_async_context(streamable_http_client(url=url, http_client=http_client))
         read_stream, write_stream, *_ = streams
@@ -459,8 +507,8 @@ class MultiMcpClient:
         except Exception as exc:  # pragma: no cover
             raise MultiMcpError("需要 pip install 'mcp>=1.6.0'") from exc
         server_cwd = str(pathlib.Path(server_path).resolve().parents[1])
-        wrapper = str(pathlib.Path(__file__).resolve().parents[2] / "assets" / "mcp_server_wrapper.py")
-        params = StdioServerParameters(command=_sys_exec(), args=[wrapper, server_path], env=None, cwd=server_cwd)
+        wrapper = str(pathlib.Path(__file__).resolve().parent / "mcp_server_wrapper.py")
+        params = StdioServerParameters(command=_sys_exec(), args=[wrapper, server_path], env=local_stdio_env(), cwd=server_cwd)
         streams = await self._stack.enter_async_context(stdio_client(params))
         read_stream, write_stream, *_ = streams
         session = await self._stack.enter_async_context(ClientSession(read_stream, write_stream))

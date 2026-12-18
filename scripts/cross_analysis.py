@@ -342,7 +342,7 @@ def specialty_scores(data: Mapping[str, Any]) -> Dict[str, Any]:
         "average": avg,
         "rating_eligible": eligible,
         "minimum_domains": 3,
-        "gate_reason": None if eligible else "主体、关键域或司法风险门禁未满足",
+        "gate_reason": None if eligible else "主体、关键资料或司法风险仍需核实",
     }
 
 
@@ -359,7 +359,7 @@ def insight_supply_risk(data: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     if restrictions is not None:
         parts.append(f"限高 {restrictions} 条")
     interp = (
-        "司法暴露触发人工核验门禁，不予供应商综合评级。"
+        "司法记录需人工核实，综合评级暂缓。"
         if (hearings or 0) >= 100 or (restrictions or 0) > 0
         else "供货能力仅按已返回核心产能字段观察；缺失字段不得由渠道、招聘或工厂规模标签替代。"
     )
@@ -738,7 +738,7 @@ def build_verdict(data: Mapping[str, Any], scores: Mapping[str, Any]) -> Dict[st
         evidence_note = (
             "、".join((blockers + concerns)[:4]) or "主体确认、关键域或工具调用证据不足"
         )
-        summary = f"评级门禁未满足，不予综合评级。需核验：{evidence_note}。"
+        summary = f"综合评级暂缓。需核验：{evidence_note}。"
     elif blockers:
         level = "不建议合作"
         recommendation = "不建议合作" if len(blockers) >= 2 else "需深入调查"
@@ -976,7 +976,7 @@ def analyze(data: Mapping[str, Any]) -> Dict[str, Any]:
         section_specs.append(
             {
                 "key": "se_investments",
-                "title": "对外投资清单（关联方敞口）",
+                "title": "对外投资与关联方清单",
                 "kind": "table",
                 "note": f"报告总量 {inv_total} 家，当前列表展示 {min(len(_investments(data)), 15)} 家；仅表示关联暴露面，未核验关联方风险传导",
                 "columns": [
@@ -995,7 +995,7 @@ def analyze(data: Mapping[str, Any]) -> Dict[str, Any]:
         section_specs.append(
             {
                 "key": "se_specialty",
-                "title": "供应商专项评分矩阵",
+                "title": "供应商分项评分",
                 "kind": "table",
                 "note": "产能证据、司法合规与风险隔离观察；缺少审计财务时财务稳健性不评分",
                 "columns": [

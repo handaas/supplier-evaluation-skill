@@ -78,8 +78,10 @@ CHART_OPTIONS_JS = r"""function handaasChartOption(spec){
     var col=v/mx>0.66?'#dc2626':(v/mx>0.33?'#d97706':'#059669');
     opt.series=[{type:'gauge',min:0,max:mx,progress:{show:true,width:14,itemStyle:{color:col}},axisLine:{lineStyle:{width:14}},axisTick:{show:false},splitLine:{length:8,lineStyle:{color:'#fff'}},pointer:{width:5},detail:{valueAnimation:false,formatter:'{value}',fontSize:28,color:col,offsetCenter:[0,'30%']},data:[{value:v,name:spec.level||''}],title:{fontSize:13,color:'#475569',offsetCenter:[0,'62%']}}];
   }else if(spec.type==='radar'){
-    opt.radar={indicator:spec.indicators,radius:'62%',axisName:{color:'#475569',fontSize:11},splitArea:{areaStyle:{color:['#f8fbff','#eef4fb']}}};
-    opt.series=[{type:'radar',areaStyle:{opacity:0.18},data:spec.series}];
+    var RADAR_COLS=['#0b3768','#d97706','#059669','#dc2626','#7c3aed'];
+    opt.color=RADAR_COLS;
+    opt.radar={indicator:spec.indicators,radius:'62%',axisName:{color:'#334155',fontSize:11,fontWeight:600},splitArea:{areaStyle:{color:['#f8fbff','#eef4fb']}}};
+    opt.series=[{type:'radar',lineStyle:{width:2.2},areaStyle:{opacity:0.16},data:(spec.series||[]).map(function(s,i){var c=s.color||RADAR_COLS[i%RADAR_COLS.length];return Object.assign({},s,{itemStyle:{color:c},lineStyle:{color:c,width:2.2},areaStyle:{color:c,opacity:0.16}});})}];
   }
   return opt;
 }
@@ -255,6 +257,8 @@ def _render_svg_batch(jobs: Sequence[Dict[str, Any]], vendor_path: pathlib.Path)
         raise RuntimeError("静态图表渲染返回了无法解析的结果。") from exc
     if not isinstance(svgs, list) or len(svgs) != len(jobs) or not all(isinstance(s, str) and s.strip() for s in svgs):
         raise RuntimeError("静态图表渲染结果不完整或为空，无法生成图表报告。")
+    from chart_evidence import describe_svg
+    svgs = [describe_svg(svg, job["spec"]) for svg, job in zip(svgs, jobs)]
     return svgs
 
 

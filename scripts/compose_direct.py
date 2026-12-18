@@ -14,13 +14,19 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
+from pathlib import Path
+import runpy
 import json
 import sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 import mcp_orchestration as orch
 import cross_analysis as xa
-from supplier_eval_model import build_peer_comparison_table, build_supplier_scorecard_model
+from supplier_eval_model import (
+    analyze_certificate_expiry,
+    build_peer_comparison_table,
+    build_supplier_scorecard_model,
+)
 from supplier_forensics import build_supplier_forensics, probe_peer_benchmarks, probe_supplier_deep
 from supplier_conclusions import synthesize_supplier_conclusions
 from cross_analysis import (
@@ -34,6 +40,9 @@ from cross_analysis import (
     _recruitment,
     _investments,
 )
+
+repair_fusion_caliber = runpy.run_path(str(Path(__file__).with_name("fusion_evidence.py")))["repair_fusion_caliber"]
+
 
 REPORT_TYPE = "supplier_evaluation_direct"
 BANNER = "供应商评估报告"
@@ -74,13 +83,19 @@ def _base_kv(data: Mapping[str, Any]) -> Dict[str, str]:
 
 
 _RISK_DIMS = [
+    ("失信被执行人", "dishonest"),
+    ("限制高消费", "restrictions"),
+    ("严重违法", "serious_violations"),
+    ("欠税公告", "tax_arrears"),
     ("行政处罚", "penalties"),
     ("经营异常", "anomalies"),
-    ("限制高消费", "restrictions"),
-    ("开庭公告", "court_hearings"),
+    ("被执行人", "enforcement"),
+    ("破产案件", "bankruptcy"),
     ("动产抵押", "mortgages"),
-    ("严重违法", "serious_violations"),
     ("知识产权出质", "ip_pledge"),
+    ("开庭公告", "court_hearings"),
+    ("法院公告", "court_announcements"),
+    ("裁判文书", "judgments"),
 ]
 
 
@@ -88,11 +103,11 @@ def _risk_dim_rows(data: Mapping[str, Any]) -> List[Dict[str, Any]]:
     risk = _risk(data)
     rows = []
     for label, key in _RISK_DIMS:
+        total_key = key + "_total"
+        tot = _i(risk.get(total_key))
         val = risk.get(key)
-        if val:
-            # 优先用 MCP total，回退到 list 长度
-            total_key = key + "_total"
-            count = risk.get(total_key) or len(val) if isinstance(val, list) else 1
+        count = tot if (tot is not None and tot > 0) else (len(val) if isinstance(val, list) and val else 0)
+        if count > 0:
             rows.append({"风险维度": label, "记录数": str(count)})
     return rows
 
@@ -100,10 +115,10 @@ def _risk_dim_rows(data: Mapping[str, Any]) -> List[Dict[str, Any]]:
 def _hearing_rows(data: Mapping[str, Any]) -> List[Dict[str, Any]]:
     """Court hearing detail records."""
     rows = []
-    for h in (_risk(data).get("court_hearings") or [])[:20]:
+    for h in (_risk(data).get("court_hearings") or [])[:25]:
         if not isinstance(h, dict):
             continue
-        case_no = _pick(h, "caseNo", "caseNumber", "caCaseNo", "案号")
+        case_no = _pick(h, "relatedCaseNumber", "caseNo", "caseNumber", "caCaseNo", "案号")
         hearing_date = _pick(
             h,
             "hearingDate",
@@ -114,28 +129,27 @@ def _hearing_rows(data: Mapping[str, Any]) -> List[Dict[str, Any]]:
             "开庭日期",
             "发布日期",
         )
+        related_party = _pick(h, "enterpriseName", "partyName", "relatedEntity", "当事人", "相关主体")
+        if not related_party and isinstance(h.get("caseRelatedPerson"), list):
+            p_names = [
+                str(p.get("name") or "").strip()
+                for p in h["caseRelatedPerson"]
+                if isinstance(p, dict) and str(p.get("name") or "").strip()
+            ]
+            if p_names:
+                related_party = "、".join(p_names[:3]) + (f" 等{len(p_names)}方" if len(p_names) > 3 else "")
         rows.append(
             {
                 "案号": str(case_no or "-"),
                 "案由": str(_pick(h, "case_reason", "caseReason", "案由") or "-"),
                 "法院": str(_pick(h, "publishUnit", "court", "法院") or "-"),
-                "相关主体": str(
-                    _pick(
-                        h,
-                        "enterpriseName",
-                        "partyName",
-                        "relatedEntity",
-                        "当事人",
-                        "相关主体",
-                    )
-                    or "-"
-                ),
+                "相关主体": str(related_party or "-"),
                 "开庭/发布日期": str(hearing_date or "-"),
                 "公告类型": str(_pick(h, "caseType", "公告类型") or "开庭公告"),
                 "去重键状态": (
                     "案号+日期可用"
                     if case_no and hearing_date
-                    else "缺少案号或日期，无法逐案去重"
+                    else ("仅案号可用" if case_no else "缺少案号或日期，无法逐案去重")
                 ),
             }
         )
@@ -228,15 +242,63 @@ def _mortgage_rows(data: Mapping[str, Any]) -> List[Dict[str, Any]]:
             continue
         if m.get("text") and len(m) <= 2:
             continue
+        mortgagee = _pick(m, "mortgagee", "抵押权人")
+        if not mortgagee and isinstance(m.get("mortgageeList"), list) and m["mortgageeList"]:
+            m0 = m["mortgageeList"][0]
+            mortgagee = m0.get("name") if isinstance(m0, dict) else str(m0)
+        gci = m.get("guaranteedCreditorInfo") if isinstance(m.get("guaranteedCreditorInfo"), dict) else {}
+        amt = _pick(m, "pledgeAmount", "金额") or gci.get("amount") or gci.get("term")
         rows.append(
             {
-                "登记编号": str(_pick(m, "mortgageRegNum", "登记编号") or "-"),
-                "抵押权人": str(_pick(m, "mortgagee", "抵押权人") or "-"),
-                "金额": str(_pick(m, "pledgeAmount", "金额") or "-"),
-                "状态": str(_pick(m, "status", "状态") or "-"),
-                "登记日期": str(_pick(m, "regDate", "登记日期") or "-"),
+                "登记编号": str(_pick(m, "mortgageId", "mortgageRegNum", "登记编号") or "-"),
+                "抵押权人": str(mortgagee or "-"),
+                "金额/期限": str(amt or "-"),
+                "状态": str(_pick(m, "status", "状态") or "历史登记"),
+                "登记日期": str(_pick(m, "date", "regDate", "登记日期") or "-"),
             }
         )
+    return rows
+
+
+def _ranking_rows(data: Mapping[str, Any]) -> List[Dict[str, str]]:
+    """Enterprise rankings detail records (世界500强/中国500强等)."""
+    rows = []
+    for r in (_operation(data).get("rankings") or [])[:35]:
+        if not isinstance(r, dict):
+            continue
+        rows.append({
+            "榜单名称": str(_pick(r, "rankingListName", "name") or "-"),
+            "榜单级别": str(_pick(r, "rankingListLevel", "rankingListType") or "-"),
+            "排名": str(_pick(r, "rank") or "-"),
+            "发布年份": str(_pick(r, "rankingListYear", "year") or "-"),
+            "发布机构": str(_pick(r, "rankingListInstitution") or "-"),
+        })
+    return rows
+
+
+def _enterprise_qual_rows(data: Mapping[str, Any]) -> List[Dict[str, str]]:
+    """Enterprise qualification records (企业技术中心/绿色工厂等)."""
+    qual = data.get("qualification") if isinstance(data.get("qualification"), Mapping) else {}
+    rows = []
+    seen: set[tuple[str, str, str, str]] = set()
+    for q in (qual.get("enterprise_quals") or [])[:30]:
+        if not isinstance(q, dict):
+            continue
+        qtype = str(_pick(q, "qualificationType", "qualificationClasses") or "-")
+        lvl = str(_pick(q, "qualificationLevel") or "-")
+        pdate = str(_pick(q, "publishDate", "publishYear") or "-")
+        agency = str(_pick(q, "agency") or "-")
+        sig = (qtype, lvl, pdate, agency)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        rows.append({
+            "资质类别": str(_pick(q, "qualificationClasses") or "-"),
+            "资质名称": qtype,
+            "认定级别": lvl,
+            "发布日期": pdate,
+            "认定机构": agency,
+        })
     return rows
 
 
@@ -254,9 +316,9 @@ def _operation_kv(data: Mapping[str, Any]) -> Dict[str, str]:
     fin_n = _i(op.get("financing_count"))
     if fin_n is not None:
         out["融资轮次"] = str(fin_n)
-    rankings = op.get("rankings") or []
-    if rankings:
-        out["上榜记录"] = str(len(rankings))
+    rankings_tot = _i(op.get("rankings_total")) or len(op.get("rankings") or [])
+    if rankings_tot:
+        out["上榜记录"] = str(rankings_tot)
     return out
 
 
@@ -601,7 +663,7 @@ def build_direct_payload(
     upstream_level = str(_risk(data).get("level") or "").strip()
     if upstream_level:
         risk_level_display = (
-            f"{upstream_level}（存在司法暴露，需人工核验；不作低风险背书）"
+            f"{upstream_level}，另有司法记录需要核实"
             if judicial_exposure and not any(
                 token in upstream_level for token in ("高", "严重")
             )
@@ -618,6 +680,31 @@ def build_direct_payload(
         for concern in verdict.get("key_concerns", [])
         if concern != "供货能力偏弱"
     ]
+    # Dual-track risk & certificate expiry analysis (core Wave 3B value layer)
+    risk_dual_track: Dict[str, Any] = dict(_risk(data).get("dual_track") or {})
+    qual_dom = data.get("qualification") if isinstance(data.get("qualification"), Mapping) else {}
+    fac_certs = _factory(data).get("managementSystemCertification") or _factory(data).get("enterpriseCertification")
+    cert_expiry: Dict[str, Any] = (
+        analyze_certificate_expiry(
+            qual_profile=qual_dom.get("profile") if isinstance(qual_dom.get("profile"), Mapping) else {},
+            hitech_list=qual_dom.get("hitech_list") or [],
+            pollution_list=qual_dom.get("pollution_list") or [],
+            enterprise_quals=qual_dom.get("enterprise_quals") or [],
+            enterprise_quals_total=_i(qual_dom.get("enterprise_quals_total")),
+            factory_certs=fac_certs,
+        )
+        if (qual_dom or fac_certs)
+        else {}
+    )
+
+    op_status_txt = str(_pick(identity_base, "经营状态", "operStatus") or "")
+    stat_red = any(k in op_status_txt for k in ("注销", "吊销", "清算", "停业"))
+    hard_veto_items = list(risk_dual_track.get("hard_veto_items") or [])
+    yellow_light_items = list(risk_dual_track.get("yellow_light_items") or [])
+    active_hard_labels = [str(it.get("label") or it.get("category") or "") for it in hard_veto_items]
+    if stat_red:
+        active_hard_labels.insert(0, f"经营状态异常（{op_status_txt}）")
+
     if not subject_confirmed:
         verdict.update(
             level="主体未确认",
@@ -626,17 +713,36 @@ def build_direct_payload(
             blockers=[],
             key_concerns=["主体身份未确认"],
         )
-    elif verdict.get("blockers"):
+    elif active_hard_labels:
         verdict.update(
-            level="不予综合评级",
-            recommendation="人工司法核验",
-            summary=f"发现需人工核验的司法或合规线索：{'、'.join(verdict['blockers'])}；不生成自定义综合或专项评分。",
+            level="须暂缓准入",
+            recommendation="由法务与采购合规核查",
+            blockers=active_hard_labels,
+            summary=f"当前存续及近12个月有 {len(active_hard_labels)} 项风险须暂缓准入（{'；'.join(active_hard_labels[:3])}）。交由法务及采购合规核查。",
+        )
+    elif yellow_light_items:
+        y_labels = [str(it.get("label") or it.get("category") or "") for it in yellow_light_items]
+        verdict.update(
+            level="附条件考察",
+            recommendation="核验整改证明，必要时设定供货限额",
+            blockers=[],
+            key_concerns=y_labels[:4],
+            summary=f"公开记录中未发现须暂停准入的事项。当前存续及近12个月有 {len(y_labels)} 项需核验（{'；'.join(y_labels[:2])}）。考察须附整改要求或设定供货限额。",
         )
     else:
+        hist_cnt = int(risk_dual_track.get("historical_count") or 0)
+        cert_warn_note = (
+            f"；另检出证照效期提醒：{cert_expiry.get('warning_headline')}"
+            if (cert_expiry and (cert_expiry.get("expiring_90d_count") or cert_expiry.get("expired_unrenewed_count")))
+            else ""
+        )
         verdict.update(
-            level="事实观察（不评分）",
-            recommendation="逐项人工核验",
-            summary="报告仅整理公开事实和上游原始口径；缺少经验证模型、审计财务与同行分母，不生成自定义综合或专项评分。",
+            level="建议进入现场审核",
+            recommendation="安排现场审核并核验续证材料" if cert_warn_note else "安排现场审核并提交采购委员会评审",
+            blockers=[],
+            summary=(
+                f"公开记录中未发现当前或近12个月须暂停准入或附条件考察的事项。12个月以前已结记录共 {hist_cnt} 类，供评审参考{cert_warn_note}。采购委员会结合现场审核结果和加权评分确定供应商。"
+            ),
         )
     risk_errors = any(str(key).startswith("risk_") for key in errors)
     evidence_gate = (
@@ -701,6 +807,7 @@ def build_direct_payload(
 
     # 工厂平台字段仅作线索，不能替代经核验的供货能力。
     factory_clues = {
+        "工厂规模": _pick(_factory(data), "factoryScale"),
         "产线数": _pick(_factory(data), "assemblyLine"),
         "普工人数": _pick(_factory(data), "boarderStaffNumber"),
         "质检人数": _pick(_factory(data), "inspectionStaffNumber"),
@@ -756,7 +863,7 @@ def build_direct_payload(
                 "title": "综合风险评分",
                 "kind": "gauge",
                 "chart": {"value_key": "风险评分", "level_key": "风险等级", "max": 100},
-                "note": "上游风险评分原始口径；若与司法事件数量冲突，不作为低风险背书",
+                "note": "评分沿用原始记录，判断风险时还需核对司法记录",
                 "pair_with": "se_risk_dims",
             },
             {"风险评分": risk_score, "风险等级": risk_level_display},
@@ -858,13 +965,69 @@ def build_direct_payload(
             "columns": [
                 ("登记编号", "登记编号"),
                 ("抵押权人", "抵押权人"),
-                ("金额", "金额"),
+                ("金额/期限", "金额/期限"),
                 ("状态", "状态"),
                 ("登记日期", "登记日期"),
             ],
         },
         mortgage_rows,
     )
+
+    ranking_rows = _ranking_rows(data)
+    if ranking_rows:
+        _add(
+            {
+                "key": "se_rankings",
+                "title": "权威企业榜单与行业背书",
+                "kind": "table",
+                "note": f"企业公开上榜记录（累计 {_operation(data).get('rankings_total') or len(ranking_rows)} 项）",
+                "columns": [
+                    ("榜单名称", "榜单名称"),
+                    ("榜单级别", "榜单级别"),
+                    ("排名", "排名"),
+                    ("发布年份", "发布年份"),
+                    ("发布机构", "发布机构"),
+                ],
+            },
+            ranking_rows,
+        )
+
+    eq_rows = _enterprise_qual_rows(data)
+    if eq_rows:
+        _add(
+            {
+                "key": "se_enterprise_quals",
+                "title": "企业专业资质与荣誉认定",
+                "kind": "table",
+                "note": f"公开企业专业资质清单（总量 {qual_dom.get('enterprise_quals_total') or len(eq_rows)} 项）",
+                "columns": [
+                    ("资质类别", "资质类别"),
+                    ("资质名称", "资质名称"),
+                    ("认定级别", "认定级别"),
+                    ("发布日期", "发布日期"),
+                    ("认定机构", "认定机构"),
+                ],
+            },
+            eq_rows,
+        )
+
+    if cert_expiry and cert_expiry.get("cert_records"):
+        _add(
+            {
+                "key": "se_cert_expiry",
+                "title": "证照有效期与续证记录",
+                "kind": "table",
+                "note": f"监测状态：{cert_expiry.get('warning_level', '-')}（{cert_expiry.get('warning_headline', '-')}）",
+                "columns": [
+                    ("cert_type", "证照类型"),
+                    ("cert_id", "证书编号"),
+                    ("expire_date", "到期日期"),
+                    ("days_display", "剩余/过期"),
+                    ("alert_level", "预警判定"),
+                ],
+            },
+            cert_expiry["cert_records"],
+        )
 
     risk_data = _risk(data)
     for ext_key, field_key, ext_title, ext_note in (
@@ -905,7 +1068,7 @@ def build_direct_payload(
     metrics: List[Dict[str, Any]] = list(cross["metrics"])
     for item in metrics:
         if item.get("label") == "上游风险评分":
-            item["hint"] = "上游原始口径；若与司法事件数量冲突，不作为低风险背书"
+            item["hint"] = "评分沿用原始记录，判断风险时还需核对司法记录"
             if judicial_exposure:
                 item.pop("delta", None)
         elif item.get("label") in ("产线数", "普工人数"):
@@ -915,6 +1078,42 @@ def build_direct_payload(
         elif item.get("label") == "在招岗位":
             item["hint"] = "招聘平台公开数量；不代表产能或履约能力"
 
+    # Enrich metrics with Dual-Track Risk, Cert Count, Cert Expiry & Rankings
+    if subject_confirmed:
+        if risk_dual_track:
+            metrics.insert(
+                0,
+                {
+                    "label": "当前及近12个月准入风险",
+                    "value": f"{risk_dual_track.get('active_redline_count', 0)} 项",
+                    "hint": f"须暂停 {risk_dual_track.get('hard_veto_count', 0)} 项，需核验 {risk_dual_track.get('yellow_light_count', 0)} 项。12个月以前已结记录 {risk_dual_track.get('historical_count', 0)} 类。",
+                },
+            )
+        if cert_expiry.get("total_certificates") is not None:
+            metrics.append(
+                {
+                    "label": "资质认证总数",
+                    "value": f"{cert_expiry['total_certificates']} 项",
+                    "hint": f"本年新增 {cert_expiry.get('certs_this_year') or 0} 项 ｜ 企业资质 {cert_expiry.get('enterprise_qual_total') or 0} 项",
+                }
+            )
+        if cert_expiry.get("warning_level"):
+            metrics.append(
+                {
+                    "label": "证照到期与续证情况",
+                    "value": str(cert_expiry["warning_level"]),
+                    "hint": str(cert_expiry.get("warning_headline") or "-"),
+                }
+            )
+        rk_tot = _i(_operation(data).get("rankings_total")) or len(_operation(data).get("rankings") or [])
+        if rk_tot > 0:
+            metrics.append(
+                {
+                    "label": "权威上榜记录",
+                    "value": f"{rk_tot} 项",
+                    "hint": f"代表：{ranking_rows[0]['榜单名称']} #{ranking_rows[0]['排名']}" if ranking_rows else "公开权威榜单收录",
+                }
+            )
     # 5. Insights (cross-domain first, then can supplement)
     insights: List[Dict[str, Any]] = list(cross["insights"])
 
@@ -971,6 +1170,7 @@ def build_direct_payload(
             data.get("enterprise"),
             data.get("risk"),
             data.get("operation"),
+            data.get("qualification"),
             data.get("channel"),
             data.get("factory"),
             data.get("recruitment"),
@@ -978,7 +1178,7 @@ def build_direct_payload(
         if _effective(d)
     )
     abstract_parts = [
-        f"本报告以「{canon}」为评估对象，直接聚合工商、风险、经营、渠道、工厂、招聘 {n_sources} 大数据源的多维原始数据，",
+        f"本报告以「{canon}」为评估对象，直接聚合工商、风险、经营、资质、渠道、工厂、招聘 {n_sources} 大业务域多维原始数据，",
     ]
     if verdict["blockers"]:
         abstract_parts.append(
@@ -1052,30 +1252,35 @@ def build_direct_payload(
         "metrics": metrics,
         "caliber": {
             "match_target": canon,
-            "match_type": "供应商评估（聚合 6 大业务域：工商/风险/经营/渠道/工厂/招聘）",
-            "data_scope": f"覆盖 {n_sources}/6 大数据源，{len(sections)} 个明细章节，{len(insights)} 条跨维度洞察",
+            "match_type": "供应商准入评估（聚合多业务域：工商/双轨风险/经营榜单/资质证照效期/渠道/工厂/招聘/标讯）",
+            "data_scope": f"覆盖 {n_sources} 大业务域公开数据，{len(sections)} 个明细章节，{len(insights)} 条跨维度洞察",
             "products": [
                 "企业大数据",
                 "企业风险洞察",
                 "企业经营分析",
+                "企业资质与证照效期",
                 "渠道洞察",
                 "工厂洞察",
                 "招聘大数据",
             ],
-            "limit": "未确认主体时所有返回仅为具名检索线索；已确认主体时也仅整理公开事实，不生成自定义评分；工厂平台字段、渠道关系及目标行业适用性需逐条核验，并结合实地考察与财务审计决策。",
+            "limit": "未确认主体时所有返回仅为具名检索线索；主体确认后，分别核查当前及近12个月风险与更早的已结记录。工厂产线、证照续期进度和财务承受能力须通过现场审核和查验原件确认。",
         },
-        "core_analysis": {**core, "sections": sections},
+        "risk_dual_track": risk_dual_track,
+        "cert_expiry": cert_expiry,
+        "core_analysis": {**core, "risk_dual_track": risk_dual_track, "cert_expiry": cert_expiry, "sections": sections},
         "representative_records": rep_records,
         "insights": insights,
         "data_source": {
-            "mcp_server": "6 MCP（工商/风险/经营/渠道/工厂/招聘）",
+            "mcp_server": "8 MCP（工商/风险/经营/资质/渠道/工厂/招聘/标讯）",
             "mcp_servers": [
                 "enterprise-mcp-server",
                 "enterprise-risk-mcp-server",
                 "enterprise-operation-mcp-server",
+                "qualification-mcp-server",
                 "factory-channel-mcp-server",
                 "factory-insight-mcp-server",
                 "recruitment-mcp-server",
+                "bidding-mcp-server",
             ],
             "mode": source_mode,
             "dry_run": dry_run,
@@ -1093,20 +1298,31 @@ def build_direct_payload(
         call_usage = meta.get("call_usage")
         if isinstance(call_usage, dict) and call_usage:
             report["data_source"]["call_usage"] = call_usage
-        if max_pages is None:
-            budget_note = (
-                "明细接口默认按单页预算采集（每接口仅请求第 1 页，该页同时用于分析与上游 total 发现，不重复计费）；"
-                "如需更多明细页，请先规划所需结论与数据维度，再用 --max-pages N 明确页数预算；"
-                "若预算不足以支撑关键结论，必须说明证据缺口与预计所需额外页数，不得悄悄降级结论或扩大计费范围。"
-            )
-            report["caliber"]["limit"] += budget_note
+        pending_sources = meta.get("billing_unconfirmed_sources")
+        if pending_sources:
+            report["data_source"]["billing_status"] = "unconfirmed"
+            report["data_source"]["billing_unconfirmed_sources"] = pending_sources
+            report["caliber"]["limit"] += "部分来源的查询计费状态待确认，已保留取得的记录。"
+        if max_pages is not None:
+            report["caliber"]["limit"] += f"每项明细最多采集 {max_pages} 页。"
+        report["caliber"]["limit"] += "各项明细的采集量及披露总量见分页统计。"
         for note in (meta.get("schema_limited") or {}).values():
             report["caliber"]["limit"] += note
     reviewed = apply_content_review(report, evidence)
     clean_peers = [str(p or "").strip() for p in peer_suppliers if str(p or "").strip()]
     if clean_peers:
         reviewed.setdefault("subject", {})["peer_suppliers"] = clean_peers
+    if buyer_company:
+        reviewed.setdefault("subject", {})["buyer_company"] = buyer_company
     dossier = build_supplier_scorecard_model(reviewed, dry_run=dry_run)
+    # In dry-run sample mode, propagate sample dual-track & cert expiry to top-level payload
+    if dry_run and not reviewed.get("risk_dual_track") and dossier.get("risk_dual_track"):
+        reviewed["risk_dual_track"] = dossier["risk_dual_track"]
+        reviewed.setdefault("core_analysis", {})["risk_dual_track"] = dossier["risk_dual_track"]
+    if dry_run and not reviewed.get("cert_expiry") and dossier.get("cert_expiry"):
+        reviewed["cert_expiry"] = dossier["cert_expiry"]
+        reviewed.setdefault("core_analysis", {})["cert_expiry"] = dossier["cert_expiry"]
+
     probe_res: Optional[Dict[str, Any]] = None
     peer_benchmarks: List[Dict[str, Any]] = []
     if (not dry_run) and deep_probe and probe_top > 0 and subject_confirmed:
@@ -1116,6 +1332,7 @@ def build_direct_payload(
             peer_suppliers=clean_peers,
             investments=_investments(data),
             max_entities=probe_top,
+            primary_qual=qual_dom,
         )
         peer_benchmarks = list((probe_res or {}).get("peer_benchmarks") or [])
     elif (not dry_run) and clean_peers and subject_confirmed:
@@ -1161,12 +1378,20 @@ def build_direct_payload(
         "buyer_conflict_enabled": bool(buyer_company or dry_run),
         "peer_comparison_enabled": bool(peer_comparison),
     }
-    raw_cnt = sum(
+    paged_scanned = sum(
+        int((p.get("_pagination") or {}).get("rows_scanned") or 0)
+        for p in (meta.get("pagination_payloads") or {}).values()
+        if isinstance(p, Mapping)
+    )
+    core_list_cnt = sum(
         len(v) for k, v in core.items()
         if k != "sections" and isinstance(v, list)
-    ) + int((probe_res or {}).get("probed_entities") or 0) + int(((probe_res or {}).get("bidding_summary") or {}).get("bid_count") or 0)
+    )
+    raw_cnt = max(core_list_cnt, paged_scanned) + int((probe_res or {}).get("probed_entities") or 0) + int(((probe_res or {}).get("bidding_summary") or {}).get("bid_count") or 0)
     reviewed["data_source"]["data_hygiene"] = {
         "raw_records": raw_cnt,
-        "summary_text": f"供应商多域原始数据已执行主体归一、列表去重及缺失值核查（核查明细记录 {raw_cnt} 条）。",
+        "summary_text": f"供应商多域原始数据已执行主体归一、列表去重、双轨风险时效切分及证照效期核查（累计核查明细记录 {raw_cnt} 条）。",
     }
-    return synthesize_supplier_conclusions(reviewed)
+    result = synthesize_supplier_conclusions(reviewed)
+    repair_fusion_caliber(result)
+    return result
