@@ -110,15 +110,26 @@ python3 supplier-evaluation-skill/scripts/verify_gate.py \
 
 > 编译完成后运行 `verify_gate.py`，检查交付文件组合、Word 内容和图表、附录，以及与数据包的一致性。
 
+### 快速查看示例交付物
+
+全部业务场景示例成品已整理在 [examples/README.md](examples/README.md)，点击下方链接可直接快速查看：
+
+| 示例场景 | 模式 | 快速查看 |
+| --- | --- | --- |
+| 宁德时代新能源科技股份有限公司 供应商评估报告 | `enterprise` | [Word](examples/supp_byd_catl/供应商准入评审备忘录_宁德时代新能源科技股份有限公司.docx) · [JSON](examples/supp_byd_catl/data.json) · [说明](examples/supp_byd_catl/README.md) |
+| 宁德时代新能源科技股份有限公司 供应商评估报告 | `enterprise` | [Word](examples/supp_peers_catl_eve_gotion/供应商准入评审备忘录_宁德时代新能源科技股份有限公司.docx) · [JSON](examples/supp_peers_catl_eve_gotion/data.json) · [说明](examples/supp_peers_catl_eve_gotion/README.md) |
+
 ## 目录结构与延伸阅读
 
 ```text
 supplier-evaluation-skill/
 ├── README.md                      # 安装、配置与使用指南
+├── PRODUCT_README.md              # 面向业务用户的产品介绍与场景说明
 ├── SKILL.md                       # 智能体使用契约、场景路由与写作规范
 ├── requirements.txt               # 本 Skill 独立运行依赖
 ├── agents/openai.yaml             # 智能体元数据定义
 ├── assets/config.example.json     # 脱敏示例配置
+├── examples/                      # 业务场景示例交付物与说明（见 examples/README.md）
 ├── references/
 │   ├── deliverable-spec.md        # 交付物规格说明
 │   ├── dimension-matrix.md        # 维度矩阵
@@ -133,6 +144,8 @@ supplier-evaluation-skill/
 ```
 
 - [使用流程、意图路由与执行契约（SKILL.md）](SKILL.md)
+- [产品介绍与业务场景说明（PRODUCT_README.md）](PRODUCT_README.md)
+- [业务场景示例交付物总览（examples/README.md）](examples/README.md)
 - [交付物规格说明（`supplier-evaluation-skill`）](references/deliverable-spec.md)
 - [维度矩阵](references/dimension-matrix.md)
 - [证据评分模型](references/evidence-scoring.md)

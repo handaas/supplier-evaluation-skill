@@ -82,6 +82,13 @@
 | 单家供应商准入评审 | Word 专报 + JSON 数据 | 近 12 个月红线判定、90/180 天临期及断证提醒、利益冲突核查与现场审厂清单 |
 | 多候选供应商横向比选定标 | Word 专报 + JSON 数据 | 同口径六维评分总表、主供/二供/备选排序、证照与履约差异对照 |
 
+**快速查看示例交付物**（更多说明见 [示例总览](examples/README.md)）：
+
+| 示例场景 | 快速查看 |
+| --- | --- |
+| 宁德时代新能源科技股份有限公司 供应商评估报告 | [Word](examples/supp_byd_catl/供应商准入评审备忘录_宁德时代新能源科技股份有限公司.docx) · [JSON](examples/supp_byd_catl/data.json) · [说明](examples/supp_byd_catl/README.md) |
+| 宁德时代新能源科技股份有限公司 供应商评估报告 | [Word](examples/supp_peers_catl_eve_gotion/供应商准入评审备忘录_宁德时代新能源科技股份有限公司.docx) · [JSON](examples/supp_peers_catl_eve_gotion/data.json) · [说明](examples/supp_peers_catl_eve_gotion/README.md) |
+
 ## 💡 使用数据时，请留意
 
 - **区分破产记录中的当事人角色。** 供应商自身被申请破产属于高危暂停信号；若它是作为债权人申请下游债务人破产，则应重点核查下游坏账对其现金流的影响，不能混为一谈。
