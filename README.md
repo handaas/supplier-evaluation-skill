@@ -1,4 +1,4 @@
-# 供应商准入评审与多候选比选（`supplier-evaluation-skill`）
+# 供应商尽调与比选助手（`supplier-evaluation-skill`）
 
 提供单家供应商准入评审和多家供应商比较。报告包含准入风险、证照有效期、产线与供货资料、采购方利益冲突和子公司司法记录。交付 Word 评审备忘录与 `data.json`。
 
